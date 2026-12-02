@@ -1,0 +1,17 @@
+[Unit]
+Description=EMA Combined 15m scanner bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/ema_bot
+ExecStart=/home/ubuntu/ema_bot/venv/bin/python /home/ubuntu/ema_bot/bot.py
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
