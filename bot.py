@@ -11,13 +11,14 @@ Python port of the TradingView strategy "EMA Combined - V2 + V3 Long (15m)".
 
 import gc
 import json
+import shutil
 import logging
 import os
 import signal
 import sys
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, time as dtime
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -34,7 +35,8 @@ load_dotenv(BASE_DIR / ".env")
 # CONFIG  (names mirror the Pine inputs)
 # ═════════════════════════════════════════════
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# several people: TELEGRAM_CHAT_ID=111111111,222222222 in .env
+TELEGRAM_CHAT_IDS = [c.strip() for c in os.getenv("TELEGRAM_CHAT_ID", "").replace(";", ",").split(",") if c.strip()]
 
 SYMBOLS = ["BTCUSDT", "ETHUSDT"]
 INTERVAL = "15m"
@@ -48,6 +50,9 @@ LOG_KEEP_DAYS = 7                     # log files older than this are deleted
 CLEANUP_LOG_MAX_AGE_H = LOG_KEEP_DAYS * 24
 
 SEND_LEVELS = True            # include entry / SL / TP in the alert message
+REPORT_TIME = "00:00"         # daily report (yesterday) + weekly report (every Monday, last Mon-Sun)
+TRADE_HISTORY_DAYS = 14       # safety net: closed trades older than this are always deleted
+# Every Monday, right after the weekly report is sent, ALL old data is wiped (see weekly_cleanup)
 
 BINANCE_URLS = [
     "https://api.binance.com",
@@ -139,20 +144,32 @@ START_TS = time.time()
 # TELEGRAM
 # ═════════════════════════════════════════════
 def send_telegram(text: str) -> bool:
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+    """Send to every chat id. Returns True if at least one recipient got it."""
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_IDS:
         log.error("Telegram token/chat id missing in .env")
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    for attempt in range(3):
-        try:
-            r = requests.post(url, data={"chat_id": TELEGRAM_CHAT_ID, "text": text}, timeout=15)
-            if r.status_code == 200:
-                return True
-            log.warning("Telegram HTTP %s: %s", r.status_code, r.text[:200])
-        except Exception as e:  # noqa: BLE001
-            log.warning("Telegram error: %s", e)
-        time.sleep(2 * (attempt + 1))
-    return False
+    parts = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [text]
+    any_ok = False
+    for chat_id in TELEGRAM_CHAT_IDS:
+        ok = True
+        for part in parts:
+            sent = False
+            for attempt in range(3):
+                try:
+                    r = requests.post(url, data={"chat_id": chat_id, "text": part}, timeout=15)
+                    if r.status_code == 200:
+                        sent = True
+                        break
+                    log.warning("Telegram HTTP %s for chat %s: %s", r.status_code, chat_id, r.text[:150])
+                    if r.status_code in (400, 401, 403):
+                        break  # permanent error (user never pressed Start / wrong id), no retry
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Telegram error (chat %s): %s", chat_id, e)
+                time.sleep(2 * (attempt + 1))
+            ok = ok and sent
+        any_ok = any_ok or ok
+    return any_ok
 
 
 # ═════════════════════════════════════════════
@@ -160,9 +177,14 @@ def send_telegram(text: str) -> bool:
 # ═════════════════════════════════════════════
 def load_state() -> dict:
     try:
-        return json.loads(STATE_FILE.read_text())
+        st = json.loads(STATE_FILE.read_text())
     except Exception:  # noqa: BLE001
-        return {"alerts": {}, "hb_sent": {}, "last_cleanup": "", "signals_today": {}}
+        st = {}
+    defaults = {"alerts": {}, "hb_sent": {}, "last_cleanup": "", "signals_today": {},
+                "trades": [], "last_daily": "", "last_weekly": ""}
+    for k, v in defaults.items():
+        st.setdefault(k, v)
+    return st
 
 
 def save_state(state: dict) -> None:
@@ -399,6 +421,81 @@ def fmt_price(x: float) -> str:
     return f"{x:,.2f}"
 
 
+def fmt_time(ms: int, fmt: str = "%d %b %H:%M") -> str:
+    return datetime.fromtimestamp(ms / 1000, TZ).strftime(fmt)
+
+
+def fmt_dur(ms: float) -> str:
+    m = max(0, int(ms // 60000))
+    h, m = divmod(m, 60)
+    d, h = divmod(h, 24)
+    if d:
+        return f"{d}d {h}h {m}m"
+    if h:
+        return f"{h}h {m}m"
+    return f"{m}m"
+
+
+def fmt_r(x: float) -> str:
+    return f"{x:+.2f}R"
+
+
+def fmt_wr(x) -> str:
+    return "-" if x is None else f"{x:.1f}%"
+
+
+# ---------- open-trade monitor (checked on closed 15m candles only) ----------
+def check_open_trades(symbol: str, df: pd.DataFrame, state: dict) -> None:
+    first_open = int(df["open_time"].iloc[0])
+    last_close = int(df["close_time"].iloc[-1]) + 1
+    changed = False
+
+    for t in state["trades"]:
+        if t["symbol"] != symbol or t["status"] != "OPEN":
+            continue
+
+        # candles after the entry candle are no longer in our history window
+        if first_open > t["open_time"] + INTERVAL_SEC * 1000:
+            t.update(status="EXPIRED", close_time=last_close, r=0.0)
+            send_telegram(f"⚠️ {symbol} {t['side']} ({t['model']}) opened {fmt_time(t['entry_time'])} IST "
+                          f"could not be tracked (bot was offline too long). Result unknown.")
+            changed = True
+            continue
+
+        is_long = t["side"] == "LONG"
+        later = df[df["open_time"] > t["open_time"]]
+        for row in later.itertuples(index=False):
+            hit_sl = row.low <= t["sl"] if is_long else row.high >= t["sl"]
+            hit_tp = row.high >= t["tp"] if is_long else row.low <= t["tp"]
+            if not (hit_sl or hit_tp):
+                continue
+
+            result = "SL" if hit_sl else "TP"   # both in same candle -> SL (conservative)
+            both = hit_sl and hit_tp
+            exit_price = t["sl"] if result == "SL" else t["tp"]
+            r = -1.0 if result == "SL" else float(t["rr"])
+            pct = (exit_price - t["entry"]) / t["entry"] * 100 * (1 if is_long else -1)
+            close_ms = int(row.close_time) + 1
+            t.update(status=result, close_time=close_ms, close_price=float(exit_price), r=round(r, 2))
+
+            icon = "✅ TP HIT" if result == "TP" else "❌ SL HIT"
+            msg = (f"{icon}: {symbol} {t['side']} ({t['model']})\n"
+                   f"Entry: {fmt_price(t['entry'])}\n"
+                   f"{'TP' if result == 'TP' else 'SL'}: {fmt_price(exit_price)}\n"
+                   f"Result: {fmt_r(t['r'])} ({pct:+.2f}%)\n"
+                   f"Closed: {fmt_time(close_ms)} IST\n"
+                   f"Duration: {fmt_dur(close_ms - t['entry_time'])}")
+            if both:
+                msg += "\nNote: SL and TP both touched in the same candle, counted as SL."
+            send_telegram(msg)
+            log.info("TRADE CLOSED %s -> %s (%s)", t["id"], result, fmt_r(t["r"]))
+            changed = True
+            break
+
+    if changed:
+        save_state(state)
+
+
 def scan_symbol(symbol: str, state: dict) -> None:
     try:
         df = fetch_candles(symbol)
@@ -414,32 +511,253 @@ def scan_symbol(symbol: str, state: dict) -> None:
         return
 
     last_price[symbol] = float(df["close"].iloc[-1])
+
+    # 1) update trades that are already open (TP / SL check on closed candles)
+    check_open_trades(symbol, df, state)
+
+    # 2) look for new setups on the last closed candle
     signals = evaluate(df)
-    candle_close = datetime.fromtimestamp(int(df["close_time"].iloc[-1]) / 1000, TZ)
+    close_ms = int(df["close_time"].iloc[-1]) + 1
     log.info("%s scanned | candle close %s | close %.2f | signals: %s",
-             symbol, candle_close.strftime("%H:%M"), last_price[symbol],
+             symbol, fmt_time(close_ms, "%H:%M"), last_price[symbol],
              [s["key"] for s in signals] or "none")
 
+    known = {t["id"] for t in state["trades"]}
     for s in signals:
-        akey = f"{symbol}|{s['key']}"
-        if state["alerts"].get(akey) == s["open_time"]:
+        tid = f"{symbol}|{s['key']}|{s['open_time']}"
+        if tid in known:
             continue  # already alerted for this candle
+        risk = abs(s["entry"] - s["sl"])
+        rr = abs(s["tp"] - s["entry"]) / risk if risk > 0 else 0.0
+        state["trades"].append({
+            "id": tid, "symbol": symbol, "key": s["key"], "model": s["model"], "side": s["side"],
+            "entry": float(s["entry"]), "sl": float(s["sl"]), "tp": float(s["tp"]), "rr": round(rr, 2),
+            "open_time": int(s["open_time"]), "entry_time": close_ms,
+            "status": "OPEN", "close_time": None, "close_price": None, "r": None,
+        })
+
         emoji = "🟢" if s["side"] == "LONG" else "🔴"
         msg = (f"{emoji} SETUP FOUND: {symbol}\n"
                f"Side: {s['side']}  ({s['model']})\n"
                f"Timeframe: {INTERVAL}\n"
-               f"Candle close: {candle_close.strftime('%d %b %H:%M')} IST")
+               f"Candle close: {fmt_time(close_ms)} IST")
         if SEND_LEVELS:
             msg += (f"\nEntry: {fmt_price(s['entry'])}\n"
                     f"SL: {fmt_price(s['sl'])}\n"
                     f"TP: {fmt_price(s['tp'])}")
-        if send_telegram(msg):
-            state["alerts"][akey] = s["open_time"]
-            today = datetime.now(TZ).strftime("%Y-%m-%d")
-            sd = state.setdefault("signals_today", {})
-            sd[today] = sd.get(today, 0) + 1
+        send_telegram(msg)
+        today = datetime.now(TZ).strftime("%Y-%m-%d")
+        sd = state.setdefault("signals_today", {})
+        sd[today] = sd.get(today, 0) + 1
+        save_state(state)
+        log.info("ALERT sent + tracking: %s", tid)
+
+
+# ═════════════════════════════════════════════
+# DAILY / WEEKLY REPORTS
+# ═════════════════════════════════════════════
+MODEL_NAMES = ["V4 Long", "V4 Short", "V3 Long", "V3 Short"]
+
+
+def day_range(d0: date, d1: date) -> tuple:
+    s = datetime.combine(d0, dtime(0, 0), tzinfo=TZ)
+    e = datetime.combine(d1, dtime(0, 0), tzinfo=TZ)
+    return int(s.timestamp() * 1000), int(e.timestamp() * 1000)
+
+
+def summarize(trs: list) -> dict:
+    wins = [t for t in trs if t["status"] == "TP"]
+    losses = [t for t in trs if t["status"] == "SL"]
+    n = len(wins) + len(losses)
+    gw = sum(t["r"] for t in wins)
+    gl = -sum(t["r"] for t in losses)
+    durs = [t["close_time"] - t["entry_time"] for t in wins + losses]
+    return {
+        "tp": len(wins), "sl": len(losses), "n": n,
+        "wr": len(wins) * 100.0 / n if n else None,
+        "net": gw - gl,
+        "pf": gw / gl if gl > 0 else None,
+        "avg_win": gw / len(wins) if wins else None,
+        "avg_loss": -gl / len(losses) if losses else None,
+        "avg_dur": sum(durs) / len(durs) if durs else None,
+    }
+
+
+def split_trades(state: dict, start_ms: int, end_ms: int) -> tuple:
+    trades = state["trades"]
+    setups = [t for t in trades if start_ms <= t["entry_time"] < end_ms]
+    closed = [t for t in trades if t["status"] in ("TP", "SL") and t["close_time"]
+              and start_ms <= t["close_time"] < end_ms]
+    return setups, closed
+
+
+def group_lines(setups: list, closed: list, keyfn, labels: list) -> list:
+    lines = []
+    for label in labels:
+        su = [t for t in setups if keyfn(t) == label]
+        cl = [t for t in closed if keyfn(t) == label]
+        if not su and not cl:
+            continue
+        s = summarize(cl)
+        lines.append(f"{label}: setups {len(su)} | TP {s['tp']} | SL {s['sl']} | "
+                     f"WR {fmt_wr(s['wr'])} | {fmt_r(s['net'])}")
+    return lines or ["-"]
+
+
+def open_lines(state: dict) -> list:
+    op = [t for t in state["trades"] if t["status"] == "OPEN"]
+    lines = [f"Open trades now: {len(op)}"]
+    for t in op[:10]:
+        lines.append(f"• {t['symbol']} {t['side']} ({t['model']}) entry {fmt_price(t['entry'])} | "
+                     f"SL {fmt_price(t['sl'])} | TP {fmt_price(t['tp'])}")
+    return lines
+
+
+def daily_report(state: dict, day: date) -> str:
+    start_ms, end_ms = day_range(day, day + timedelta(days=1))
+    setups, closed = split_trades(state, start_ms, end_ms)
+    s = summarize(closed)
+    lines = ["📊 DAILY REPORT", f"Date: {day:%d %b %Y} (IST)", "",
+             f"Setups found: {len(setups)}",
+             f"Trades closed: {s['n']}  (✅ TP {s['tp']} | ❌ SL {s['sl']})",
+             f"Win rate: {fmt_wr(s['wr'])}",
+             f"Net result: {fmt_r(s['net'])}", "",
+             "By pair:"]
+    lines += group_lines(setups, closed, lambda t: t["symbol"], SYMBOLS)
+    lines += ["", "By model:"]
+    lines += group_lines(setups, closed, lambda t: t["model"], MODEL_NAMES)
+    lines += [""] + open_lines(state)
+    lines += ["", "Closed = trades that hit TP/SL that day (may include setups from earlier days)."]
+    return "\n".join(lines)
+
+
+def weekly_report(state: dict, week_start: date) -> str:
+    week_end = week_start + timedelta(days=7)
+    start_ms, end_ms = day_range(week_start, week_end)
+    setups, closed = split_trades(state, start_ms, end_ms)
+    s = summarize(closed)
+
+    streak = best = 0
+    for t in sorted(closed, key=lambda x: x["close_time"]):
+        if t["status"] == "SL":
+            streak += 1
+            best = max(best, streak)
+        else:
+            streak = 0
+
+    open_n = sum(1 for t in state["trades"] if t["status"] == "OPEN")
+    last_day = week_end - timedelta(days=1)
+    pf_txt = "-" if s["pf"] is None else format(s["pf"], ".2f")
+    avg_win_txt = "-" if s["avg_win"] is None else fmt_r(s["avg_win"])
+    avg_loss_txt = "-" if s["avg_loss"] is None else fmt_r(s["avg_loss"])
+    avg_dur_txt = "-" if s["avg_dur"] is None else fmt_dur(s["avg_dur"])
+    lines = ["📅 WEEKLY REPORT", f"Week: {week_start:%d %b} – {last_day:%d %b %Y} (IST)", "",
+             f"Total setups captured: {len(setups)}",
+             f"Trades closed: {s['n']}  (✅ TP {s['tp']} | ❌ SL {s['sl']})",
+             f"Still open: {open_n}",
+             f"Win rate: {fmt_wr(s['wr'])}",
+             f"Net result: {fmt_r(s['net'])}",
+             f"Profit factor: {pf_txt}",
+             f"Avg win: {avg_win_txt} | Avg loss: {avg_loss_txt}",
+             f"Avg trade duration: {avg_dur_txt}",
+             f"Longest losing streak: {best}", "",
+             "By pair:"]
+    lines += group_lines(setups, closed, lambda t: t["symbol"], SYMBOLS)
+    lines += ["", "By model:"]
+    lines += group_lines(setups, closed, lambda t: t["model"], MODEL_NAMES)
+    lines += ["", "Long vs Short:"]
+    lines += group_lines(setups, closed, lambda t: t["side"], ["LONG", "SHORT"])
+    lines += ["", "Day by day:"]
+    for i in range(7):
+        d = week_start + timedelta(days=i)
+        ds, de = day_range(d, d + timedelta(days=1))
+        su = [t for t in setups if ds <= t["entry_time"] < de]
+        cl = [t for t in closed if ds <= t["close_time"] < de]
+        sd = summarize(cl)
+        lines.append(f"{d:%a %d %b}: setups {len(su)} | TP {sd['tp']} | SL {sd['sl']} | {fmt_r(sd['net'])}")
+    lines += ["", "Result in R (1R = distance from entry to SL). Win rate counts trades closed in the week."]
+    return "\n".join(lines)
+
+
+def weekly_cleanup(state: dict, cutoff_ms: int) -> None:
+    """Wipe old data after the weekly report. Open trades and report markers are kept."""
+    before = len(state["trades"])
+    state["trades"] = [t for t in state["trades"]
+                       if t["status"] == "OPEN" or (t["close_time"] or 0) >= cutoff_ms]
+    trades_removed = before - len(state["trades"])
+
+    files_removed, freed = 0, 0
+    for f in LOG_DIR.iterdir():
+        if f.name == "bot.log":
+            continue
+        try:
+            if f.is_file():
+                freed += f.stat().st_size
+                f.unlink()
+                files_removed += 1
+        except Exception as e:  # noqa: BLE001
+            log.warning("weekly cleanup could not delete %s: %s", f, e)
+    try:  # empty the current log file too
+        freed += (LOG_DIR / "bot.log").stat().st_size
+        _fh.acquire()
+        try:
+            _fh.flush()
+            _fh.stream.seek(0)
+            _fh.stream.truncate()
+        finally:
+            _fh.release()
+    except Exception as e:  # noqa: BLE001
+        log.warning("weekly cleanup could not empty bot.log: %s", e)
+    for name in ("data", "__pycache__"):   # backtest cache + python cache (regenerated when needed)
+        shutil.rmtree(BASE_DIR / name, ignore_errors=True)
+
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    state["alerts"] = {}
+    state["hb_sent"] = {k: v for k, v in state["hb_sent"].items() if k.startswith(today)}
+    state["signals_today"] = {k: v for k, v in state.get("signals_today", {}).items() if k == today}
+    save_state(state)
+    gc.collect()
+    log.info("Weekly cleanup done: %d trades, %d log files (%.1f KB) removed", trades_removed, files_removed, freed / 1024)
+    send_telegram(f"🧹 Weekly cleanup done\n"
+                  f"Old trades deleted: {trades_removed}\n"
+                  f"Log files deleted: {files_removed + 1}\n"
+                  f"Open trades kept: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}")
+
+
+def report_due(now: datetime) -> bool:
+    hh, mm = map(int, REPORT_TIME.split(":"))
+    return now >= now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+
+
+def init_reports(state: dict) -> None:
+    """First start: don't send reports for periods the bot did not run."""
+    today = datetime.now(TZ).date()
+    if not state.get("last_daily"):
+        state["last_daily"] = (today - timedelta(days=1)).isoformat()
+    if not state.get("last_weekly"):
+        state["last_weekly"] = (today - timedelta(days=today.weekday() + 7)).isoformat()
+
+
+def check_reports(state: dict) -> None:
+    now = datetime.now(TZ)
+    if not report_due(now):
+        return
+    today = now.date()
+
+    yday = today - timedelta(days=1)
+    if state.get("last_daily") != yday.isoformat():
+        if send_telegram(daily_report(state, yday)):
+            state["last_daily"] = yday.isoformat()
             save_state(state)
-            log.info("ALERT sent: %s", akey)
+            log.info("Daily report sent for %s", yday)
+
+    week_start = today - timedelta(days=today.weekday() + 7)   # last full Mon-Sun week
+    if state.get("last_weekly") != week_start.isoformat():
+        if send_telegram(weekly_report(state, week_start)):
+            state["last_weekly"] = week_start.isoformat()
+            save_state(state)
+            log.info("Weekly report sent for week starting %s", week_start)
+            weekly_cleanup(state, day_range(week_start, week_start + timedelta(days=7))[1])
 
 
 # ═════════════════════════════════════════════
@@ -471,6 +789,7 @@ def check_heartbeat(state: dict) -> None:
                    f"Time: {now:%d %b %H:%M} IST\n"
                    f"Uptime: {uptime_str()}\n"
                    f"Setups today: {state.get('signals_today', {}).get(today, 0)}\n"
+                   f"Open trades: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}\n"
                    f"{prices}")
             if send_telegram(msg):
                 state["hb_sent"][key] = True
@@ -499,8 +818,12 @@ def daily_cleanup(state: dict) -> None:
     # prune old state entries
     state["hb_sent"] = {k: v for k, v in state["hb_sent"].items() if k.startswith(today)}
     state["signals_today"] = {k: v for k, v in state.get("signals_today", {}).items() if k == today}
-    min_ts = int((time.time() - 2 * 86400) * 1000)
-    state["alerts"] = {k: v for k, v in state["alerts"].items() if v >= min_ts}
+    state["alerts"] = {}
+    keep_ts = int((time.time() - TRADE_HISTORY_DAYS * 86400) * 1000)
+    before = len(state["trades"])
+    state["trades"] = [t for t in state["trades"]
+                       if t["status"] == "OPEN" or (t["close_time"] or 0) >= keep_ts]
+    log.info("Trade history pruned: %d -> %d", before, len(state["trades"]))
 
     state["last_cleanup"] = today
     save_state(state)
@@ -538,11 +861,13 @@ def main() -> None:
 
     state = load_state()
     mark_past_heartbeats(state)
+    init_reports(state)
     save_state(state)
 
     send_telegram(f"🚀 EMA scanner STARTED\n"
                   f"Pairs: {', '.join(SYMBOLS)}\n"
                   f"Timeframe: {INTERVAL}\n"
+                  f"Open trades being tracked: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}\n"
                   f"Time: {datetime.now(TZ):%d %b %H:%M} IST")
     log.info("Bot started")
 
@@ -562,6 +887,7 @@ def main() -> None:
             for s in SYMBOLS:
                 scan_symbol(s, state)
             check_heartbeat(state)
+            check_reports(state)
             show_next_scan()
     except Exception as e:  # noqa: BLE001
         log.exception("Fatal error")
