@@ -1,4 +1,5 @@
 # EMA Combined Scanner Bot (BTCUSDT + ETHUSDT, 15m)
+Models: V4 Long/Short, V3 Long/Short, Trendline Breakout Long/Short
 
 ## 1. Telegram setup (2 min)
 1. Open Telegram -> @BotFather -> /newbot -> copy the token.
@@ -43,4 +44,5 @@ journalctl -u ema-bot -f                 # live logs
 
 ## Change settings
 All Pine inputs are constants at the top of bot.py (same names/values as your script).
+Trendline settings are the `TL_*` / `ENABLE_TL_*` constants (same as the KedArc Pine inputs).
 Set `SEND_LEVELS = False` if you only want "setup found + pair".

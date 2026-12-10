@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-EMA Combined scanner (V4 Long / V4 Short / V3 Long / V3 Short)
-Python port of the TradingView strategy "EMA Combined - V2 + V3 Long (15m)".
+EMA Combined scanner (V4 Long / V4 Short / V3 Long / V3 Short + Trendline Breakout Long / Short)
+Python port of the TradingView strategy "EMA Combined - V2 + V3 Long (15m)"
+plus "Trendline Breakout Strategy [KedArc Quant]" (two-pivot trendline breakout, EMA filter, ATR SL/TP).
 
 - Scans BTCUSDT and ETHUSDT on every closed 15m candle, 24x7
 - Sends a Telegram message when a setup forms
@@ -118,6 +119,16 @@ V3L_RR, V3L_SL_BUF, V3L_MIN_RISK, V3L_MAX_RISK = 1.0, 0.0, 0.0, 99.0
 # --- same-candle priority: "V4", "V3" or "SKIP" ---
 LONG_PRIORITY = "V4"
 SHORT_PRIORITY = "V4"
+
+# --- Trendline Breakout (same names/values as the KedArc Pine inputs) ---
+ENABLE_TL_LONG = True         # "Enable Longs"   : close breaks ABOVE the downtrend line
+ENABLE_TL_SHORT = True        # "Enable Shorts"  : close breaks BELOW the uptrend line
+TL_PIV_LR = 5                 # "Pivot left/right bars"
+TL_USE_MA = True              # "Use MA filter" (longs only above MA, shorts only below)
+TL_MA_LEN = 200               # "MA length" (EMA)
+TL_ATR_MULT = 2.0             # "ATR stop x ATR"  (ATR length = ATR_LEN = 14)
+TL_TP_R = 2.0                 # "Take profit (R multiple of stop)"
+TL_MAX_PIVOTS = 20            # Pine keeps the last 20 pivots per side
 
 # ═════════════════════════════════════════════
 # LOGGING
@@ -239,6 +250,7 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["ema9"] = c.ewm(span=FAST_LEN, adjust=False).mean()
     df["ema20"] = c.ewm(span=SLOW_LEN, adjust=False).mean()
     df["ema200"] = c.ewm(span=ANCHOR_LEN, adjust=False).mean()
+    df["tl_ma"] = c.ewm(span=TL_MA_LEN, adjust=False).mean()   # trendline strategy MA filter
 
     prev_c = c.shift(1)
     tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
@@ -401,6 +413,94 @@ def iter_signals(df: pd.DataFrame):
             yield i, out
 
 
+def iter_trendline_signals(df: pd.DataFrame):
+    """
+    Port of "Trendline Breakout Strategy [KedArc Quant]" (bar by bar, same order as Pine).
+      - pivots (left/right = TL_PIV_LR) are confirmed TL_PIV_LR bars late, last TL_MAX_PIVOTS kept
+      - uptrend line   = last two pivot lows  if they are higher lows  (extends right)
+      - downtrend line = last two pivot highs if they are lower highs  (extends right)
+      - a line that no longer qualifies is NOT deleted (Pine keeps the old one until replaced)
+      - LONG  : close crosses above downtrend line (+ close > MA when TL_USE_MA)
+      - SHORT : close crosses below uptrend line   (+ close < MA when TL_USE_MA)
+      - SL = close -/+ TL_ATR_MULT*ATR, TP = close +/- TL_TP_R*TL_ATR_MULT*ATR
+    Yields (bar_index, [signals]) like iter_signals().
+    """
+    n = len(df)
+    h, l, c = (df[k].values for k in ("high", "low", "close"))
+    ma, atr = df["tl_ma"].values, df["atr"].values
+    L = TL_PIV_LR
+    nan = float("nan")
+
+    pl_x, pl_y, ph_x, ph_y = [], [], [], []
+    up_line = None            # (x1, y1, x2, y2)
+    dn_line = None
+    prev_up = prev_dn = nan   # line price on the previous bar (Pine series [1])
+
+    def price_at(line, x):
+        if line is None:
+            return nan
+        x1, y1, x2, y2 = line
+        return y1 + (y2 - y1) / (x2 - x1) * (x - x1)
+
+    for i in range(n):
+        # ---- pivots confirmed on this bar (candidate bar = i - L) ----
+        j = i - L
+        if j >= L:
+            if l[j] <= l[j - L:i + 1].min():
+                pl_x.append(j)
+                pl_y.append(float(l[j]))
+                if len(pl_x) > TL_MAX_PIVOTS:
+                    del pl_x[0], pl_y[0]
+            if h[j] >= h[j - L:i + 1].max():
+                ph_x.append(j)
+                ph_y.append(float(h[j]))
+                if len(ph_x) > TL_MAX_PIVOTS:
+                    del ph_x[0], ph_y[0]
+
+        # ---- (re)build lines from the two most recent pivots ----
+        if len(pl_x) >= 2 and pl_y[-1] > pl_y[-2] and pl_x[-1] > pl_x[-2]:
+            up_line = (pl_x[-2], pl_y[-2], pl_x[-1], pl_y[-1])
+        if len(ph_x) >= 2 and ph_y[-1] < ph_y[-2] and ph_x[-1] > ph_x[-2]:
+            dn_line = (ph_x[-2], ph_y[-2], ph_x[-1], ph_y[-1])
+
+        up_price = price_at(up_line, i)
+        dn_price = price_at(dn_line, i)
+
+        if i >= 1:
+            cross_above = (dn_price == dn_price and prev_dn == prev_dn
+                           and c[i] > dn_price and c[i - 1] <= prev_dn)       # ta.crossover(close, downPrice)
+            cross_below = (up_price == up_price and prev_up == prev_up
+                           and c[i] < up_price and c[i - 1] >= prev_up)       # ta.crossunder(close, upPrice)
+            long_break = ENABLE_TL_LONG and cross_above and (not TL_USE_MA or c[i] > ma[i])
+            short_break = ENABLE_TL_SHORT and cross_below and (not TL_USE_MA or c[i] < ma[i])
+
+            out = []
+            dist = TL_ATR_MULT * atr[i]
+            if long_break:
+                out.append({"key": "TL_LONG", "side": "LONG", "model": "Trendline Long",
+                            "entry": float(c[i]), "sl": float(c[i] - dist), "tp": float(c[i] + TL_TP_R * dist),
+                            "open_time": int(df["open_time"].iloc[i]),
+                            "note": f"Broke above downtrend line ({dn_price:,.2f})"})
+            if short_break:
+                out.append({"key": "TL_SHORT", "side": "SHORT", "model": "Trendline Short",
+                            "entry": float(c[i]), "sl": float(c[i] + dist), "tp": float(c[i] - TL_TP_R * dist),
+                            "open_time": int(df["open_time"].iloc[i]),
+                            "note": f"Broke below uptrend line ({up_price:,.2f})"})
+            if out:
+                yield i, out
+
+        prev_up, prev_dn = up_price, dn_price
+
+
+def evaluate_trendline(df: pd.DataFrame) -> list[dict]:
+    """Trendline breakout signals on the LAST closed bar only."""
+    last = len(df) - 1
+    for i, sigs in iter_trendline_signals(df):
+        if i == last:
+            return sigs
+    return []
+
+
 def evaluate(df: pd.DataFrame) -> list[dict]:
     """Signals on the LAST closed bar only (used by the live scanner)."""
     last = len(df) - 1
@@ -516,7 +616,7 @@ def scan_symbol(symbol: str, state: dict) -> None:
     check_open_trades(symbol, df, state)
 
     # 2) look for new setups on the last closed candle
-    signals = evaluate(df)
+    signals = evaluate(df) + evaluate_trendline(df)
     close_ms = int(df["close_time"].iloc[-1]) + 1
     log.info("%s scanned | candle close %s | close %.2f | signals: %s",
              symbol, fmt_time(close_ms, "%H:%M"), last_price[symbol],
@@ -541,6 +641,8 @@ def scan_symbol(symbol: str, state: dict) -> None:
                f"Side: {s['side']}  ({s['model']})\n"
                f"Timeframe: {INTERVAL}\n"
                f"Candle close: {fmt_time(close_ms)} IST")
+        if s.get("note"):
+            msg += f"\n{s['note']}"
         if SEND_LEVELS:
             msg += (f"\nEntry: {fmt_price(s['entry'])}\n"
                     f"SL: {fmt_price(s['sl'])}\n"
@@ -556,7 +658,7 @@ def scan_symbol(symbol: str, state: dict) -> None:
 # ═════════════════════════════════════════════
 # DAILY / WEEKLY REPORTS
 # ═════════════════════════════════════════════
-MODEL_NAMES = ["V4 Long", "V4 Short", "V3 Long", "V3 Short"]
+MODEL_NAMES = ["V4 Long", "V4 Short", "V3 Long", "V3 Short", "Trendline Long", "Trendline Short"]
 
 
 def day_range(d0: date, d1: date) -> tuple:
