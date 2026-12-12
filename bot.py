@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
-EMA Combined scanner (V4 Long / V4 Short / V3 Long / V3 Short / TL Long / TL Short)
-Python port of the TradingView strategy "EMA Combined - V2 + V3 Long (15m)"
-plus the "EMA 200 + Trendline Breakout Strategy" Pine script (TL Long / TL Short).
+EMA + Supertrend V5 scanner (BTCUSDT + ETHUSDT, 15m)
+Python port of the TradingView strategy "EMA + Supertrend Pullback Strategy V5".
 
-- Scans BTCUSDT and ETHUSDT on every closed 15m candle, 24x7
-- Sends a Telegram message when a setup forms
-- Sends start / stop messages and 2 heartbeats per day
-- Cleans logs / old state once a day automatically
+- Scans every closed 15m candle, 24x7
+- Sends a Telegram alert (entry / SL / TP) when a setup forms, one open trade per pair
+- Tracks TP / SL, sends heartbeats and daily / weekly reports
+- Alerts only: it does not place orders
 """
 
 import gc
@@ -62,81 +61,39 @@ BINANCE_URLS = [
     "https://data-api.binance.vision",
 ]
 
-# --- model switches ---
-ENABLE_V4_LONG = True
-ENABLE_V4_SHORT = True
-ENABLE_V3_SHORT = True
-ENABLE_V3_LONG = True
-ENABLE_TL_LONG = True         # trendline breakout above downtrend line
-ENABLE_TL_SHORT = True        # trendline breakdown below uptrend line
+# --- EMA + Supertrend V5 (same values as your TradingView inputs) ---
+MODEL_LONG, MODEL_SHORT = "EMA-ST Long", "EMA-ST Short"
+EMA_LEN = 20
+ST_ATR_LEN, ST_FACTOR = 10, 3.0
+ATR_LEN, ADX_LEN = 14, 14
 
-# --- EMA ---
-FAST_LEN, SLOW_LEN, ANCHOR_LEN, ATR_LEN = 9, 20, 200, 14
+TOUCH_BUFFER_ATR = 0.1        # EMA approach buffer
+SETUP_EXPIRY = 3              # candles a pullback setup stays valid
+MIN_BODY_PCT = 55.0
+MIN_RANGE_ATR = 0.5
+CLOSE_STRENGTH_PCT = 70.0
+ALLOW_BREAK_ENTRY = True      # EMA break entry
+USE_ADX, ADX_MIN = True, 20.0
 
-# --- filters ---
-USE_ANCHOR = True
-USE_ADX = True
-ADX_LEN = 14
-USE_FLAT = True
-SLOPE_LOOKBACK = 6
+RR = 1.2
+SL_BUF_ATR = 0.1              # SL = Supertrend -/+ ATR x this
+# Biggest SL allowed. 800 points is for BTC; ETH uses a % of price because
+# 800 points would never filter anything on ETH.
+MAX_SL = {"BTCUSDT": ("points", 800.0), "ETHUSDT": ("pct", 1.7)}
 
-# --- V4 Long ---
-V4L_MAX_ENTRIES = 99
-V4L_TOUCH_ATR = 0.5
-V4L_PREV_COLOR = True
-V4L_CLOSE_BREAK = True
-V4L_WICK_RULE = True
-V4L_USE_FILTERS = True
-V4L_ADX_MIN = 20.0
-V4L_MIN_MOVE = 0.5
-V4L_SLOPE_ON = True
-V4L_SLOPE_BARS = 20
-V4L_RR, V4L_SL_BUF, V4L_MIN_RISK, V4L_MAX_RISK = 1.0, 0.0, 0.0, 99.0
+USE_TIME_FILTER = False       # OFF, same as your TradingView settings
+BLOCK_START, BLOCK_END = 8 * 60, 12 * 60 + 30   # IST minutes, used only if filter is ON
 
-# --- V4 Short ---
-V4S_MAX_ENTRIES = 99
-V4S_TOUCH_ATR = 0.5
-V4S_PREV_COLOR = True
-V4S_CLOSE_BREAK = True
-V4S_WICK_RULE = True
-V4S_USE_FILTERS = True
-V4S_ADX_MIN = 18.0
-V4S_MIN_MOVE = 0.4
-V4S_RR, V4S_SL_BUF, V4S_MIN_RISK, V4S_MAX_RISK = 1.5, 0.0, 0.0, 99.0
+# --- position size ---
+RISK_USD = 30.0               # money lost if SL is hit
+INCLUDE_FEES = True           # True = SL loss + fees stays within RISK_USD
+FEE_PCT = 0.05                # exchange fee per side, % (check your exchange)
+# Coins in 1 lot on YOUR exchange, e.g. {"BTCUSDT": 0.001, "ETHUSDT": 0.01}.
+# Check the contract details first. None = show only the quantity in coins.
+LOT_SIZE = {"BTCUSDT": None, "ETHUSDT": None}
+QTY_DECIMALS = 3              # quantity is rounded DOWN
 
-# --- V3 Short ---
-V3S_BUFFER_ATR = 0.25
-V3S_USE_FILTERS = True
-V3S_ADX_MIN = 20.0
-V3S_MIN_MOVE = 0.5
-V3S_RR, V3S_SL_BUF, V3S_MIN_RISK, V3S_MAX_RISK = 1.0, 0.0, 0.0, 99.0
-
-# --- V3 Long ---
-V3L_BUFFER_ATR = 0.25
-V3L_USE_FILTERS = True
-V3L_ADX_MIN = 20.0
-V3L_MIN_MOVE = 0.5
-V3L_RR, V3L_SL_BUF, V3L_MIN_RISK, V3L_MAX_RISK = 1.0, 0.0, 0.0, 99.0
-
-# --- Trendline Breakout (port of Pine "EMA 200 + Trendline Breakout Strategy", TL-RR1.2) ---
-# Ascending line = 2 pivot lows (higher low) -> alert when close breaks DOWN through it (TL Short)
-# Descending line = 2 pivot highs (lower high) -> alert when close breaks UP through it (TL Long)
-# No EMA / candle / momentum filters (same as the Pine script).
-TL_PIVOT_LEFT = 3             # pivot left bars
-TL_PIVOT_RIGHT = 3            # pivot right bars (pivot is confirmed this many bars late)
-TL_MIN_GAP = 8                # min trendline length (candles between the 2 pivots)
-TL_MAX_GAP = 80               # max trendline length
-TL_MAX_AGE = 100              # a line is dropped this many bars after it was created
-TL_MIN_SLOPE_PCT = 0.005      # min slope, % per bar
-TL_TOLERANCE_ATR = 0.15       # closes may sit this far (x ATR) on the wrong side of the line
-TL_ATR_LEN = 14
-TL_RR = 1.2                   # TP = TL_RR x risk
-TL_SL_BUF_ATR = 0.05          # SL = last swing +/- ATR x this
-TL_MIN_TICK = 0.01            # min risk (Pine: syminfo.mintick; BTCUSDT / ETHUSDT = 0.01)
-
-# --- same-candle priority: "V4", "V3" or "SKIP" ---
-LONG_PRIORITY = "V4"
-SHORT_PRIORITY = "V4"
+TEST_NOTE = "Test signal: strategy not proven yet"   # set to "" to hide
 
 # ═════════════════════════════════════════════
 # LOGGING
@@ -203,6 +160,8 @@ def load_state() -> dict:
                 "trades": [], "last_daily": "", "last_weekly": ""}
     for k, v in defaults.items():
         st.setdefault(k, v)
+    # drop trades that belong to the old, removed strategies
+    st["trades"] = [t for t in st["trades"] if t.get("model") in (MODEL_LONG, MODEL_SHORT)]
     return st
 
 
@@ -255,16 +214,32 @@ def rma(s: pd.Series, n: int) -> pd.Series:
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     c, h, l = df["close"], df["high"], df["low"]
-    df["ema9"] = c.ewm(span=FAST_LEN, adjust=False).mean()
-    df["ema20"] = c.ewm(span=SLOW_LEN, adjust=False).mean()
-    df["ema200"] = c.ewm(span=ANCHOR_LEN, adjust=False).mean()
+    df["ema"] = c.ewm(span=EMA_LEN, adjust=False).mean()
 
     prev_c = c.shift(1)
     tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
     df["atr"] = rma(tr, ATR_LEN)
-    df["tl_atr"] = rma(tr, TL_ATR_LEN)
 
-    # ta.dmi(adxLen, adxLen)
+    # ta.supertrend: direction -1 = green, +1 = red
+    st_atr = rma(tr, ST_ATR_LEN).values
+    hl2 = ((h + l) / 2).values
+    upper, lower = hl2 + ST_FACTOR * st_atr, hl2 - ST_FACTOR * st_atr
+    close = c.values
+    line, direction = np.empty(len(df)), np.ones(len(df))
+    line[0] = upper[0]
+    for i in range(1, len(df)):
+        if not (lower[i] > lower[i - 1] or close[i - 1] < lower[i - 1]):
+            lower[i] = lower[i - 1]
+        if not (upper[i] < upper[i - 1] or close[i - 1] > upper[i - 1]):
+            upper[i] = upper[i - 1]
+        if direction[i - 1] == 1:
+            direction[i] = -1 if close[i] > upper[i] else 1
+        else:
+            direction[i] = 1 if close[i] < lower[i] else -1
+        line[i] = lower[i] if direction[i] == -1 else upper[i]
+    df["st"], df["st_dir"] = line, direction
+
+    # ta.dmi(14, 14)
     up = h.diff()
     down = -l.diff()
     plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index)
@@ -278,266 +253,113 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ═════════════════════════════════════════════
-# TRENDLINE BREAKOUT  (port of the Pine pivot / trendline logic)
-# ═════════════════════════════════════════════
-def trendline_breaks(df: pd.DataFrame) -> dict:
-    """Walk the candles exactly like the Pine strategy and return
-    {bar_index: {"TL_LONG"/"TL_SHORT": (side, model, entry, sl, tp, note)}}.
-
-    Per bar, in the same order as Pine:
-      1. confirm pivots (ta.pivothigh / ta.pivotlow, left/right bars)
-      2. try to create a new line from the previous pivot to this one (only if none active)
-      3. detect the first close through an active line (and line age ok)
-      4. build entry / SL (last swing +/- ATR buffer) / TP (RR)
-      5. deactivate the line once broken or too old
-    """
-    n = len(df)
-    L, R = TL_PIVOT_LEFT, TL_PIVOT_RIGHT
-    c, h, l = df["close"].values, df["high"].values, df["low"].values
-    atr = df["tl_atr"].values
-    out: dict = {}
-
-    last_ph = last_pl = None
-    last_ph_bar = last_pl_bar = None
-    asc = None     # {"x1","y1","slope","created"}  support line (pivot lows)
-    desc = None    # resistance line (pivot highs)
-
-    def line_ok(x1, y1, x2, y2, i, ascending, tol):
-        """Pine f_validateLine: every close from x1..i must stay on the right side of the line."""
-        lookback = i - x1
-        if not (0 < lookback <= 500):
-            return False
-        slope = (y2 - y1) / (x2 - x1)
-        proj = y1 + slope * (np.arange(x1, i + 1) - x1)
-        cl = c[x1:i + 1]
-        return not np.any(cl < proj - tol) if ascending else not np.any(cl > proj + tol)
-
-    for i in range(L + R, n):
-        cb = i - R                                   # the bar the pivot sits on
-        wl, wh = l[cb - L:cb + R + 1], h[cb - L:cb + R + 1]
-        is_pl = l[cb] < wl[:L].min() and l[cb] <= wl[L + 1:].min()
-        is_ph = h[cb] > wh[:L].max() and h[cb] >= wh[L + 1:].max()
-        tol = atr[i] * TL_TOLERANCE_ATR
-
-        # ---- ascending support line from pivot lows ----
-        if is_pl:
-            nb, npz = cb, l[cb]
-            if last_pl is not None:
-                gap = nb - last_pl_bar
-                slope_pct = (npz - last_pl) / last_pl / gap * 100 if gap > 0 else 0.0
-                if (npz > last_pl and TL_MIN_GAP <= gap <= TL_MAX_GAP
-                        and slope_pct >= TL_MIN_SLOPE_PCT and asc is None):
-                    proj = npz + (npz - last_pl) / gap * (i - nb)
-                    if line_ok(last_pl_bar, last_pl, nb, npz, i, True, tol) and c[i] >= proj:
-                        asc = {"x1": last_pl_bar, "y1": last_pl,
-                               "slope": (npz - last_pl) / (nb - last_pl_bar), "created": i}
-            last_pl, last_pl_bar = npz, nb
-
-        # ---- descending resistance line from pivot highs ----
-        if is_ph:
-            nb, npz = cb, h[cb]
-            if last_ph is not None:
-                gap = nb - last_ph_bar
-                slope_pct = (last_ph - npz) / last_ph / gap * 100 if gap > 0 else 0.0
-                if (npz < last_ph and TL_MIN_GAP <= gap <= TL_MAX_GAP
-                        and slope_pct >= TL_MIN_SLOPE_PCT and desc is None):
-                    proj = npz + (npz - last_ph) / gap * (i - nb)
-                    if line_ok(last_ph_bar, last_ph, nb, npz, i, False, tol) and c[i] <= proj:
-                        desc = {"x1": last_ph_bar, "y1": last_ph,
-                                "slope": (npz - last_ph) / (nb - last_ph_bar), "created": i}
-            last_ph, last_ph_bar = npz, nb
-
-        asc_p = asc["y1"] + asc["slope"] * (i - asc["x1"]) if asc else None
-        desc_p = desc["y1"] + desc["slope"] * (i - desc["x1"]) if desc else None
-
-        # ---- breakouts ----
-        sigs = {}
-        if (ENABLE_TL_SHORT and asc and i - asc["created"] <= TL_MAX_AGE and i > asc["created"]
-                and c[i - 1] >= asc["y1"] + asc["slope"] * (i - 1 - asc["x1"]) and c[i] < asc_p
-                and last_ph is not None):
-            sl = last_ph + atr[i] * TL_SL_BUF_ATR
-            risk = sl - c[i]
-            if risk > TL_MIN_TICK:
-                sigs["TL_SHORT"] = ("SHORT", "TL Short", c[i], sl, c[i] - risk * TL_RR,
-                                    f"Broke below ascending trendline ({fmt_price(asc_p)})")
-        if (ENABLE_TL_LONG and desc and i - desc["created"] <= TL_MAX_AGE and i > desc["created"]
-                and c[i - 1] <= desc["y1"] + desc["slope"] * (i - 1 - desc["x1"]) and c[i] > desc_p
-                and last_pl is not None):
-            sl = last_pl - atr[i] * TL_SL_BUF_ATR
-            risk = c[i] - sl
-            if risk > TL_MIN_TICK:
-                sigs["TL_LONG"] = ("LONG", "TL Long", c[i], sl, c[i] + risk * TL_RR,
-                                   f"Broke above descending trendline ({fmt_price(desc_p)})")
-        if sigs:
-            out[i] = sigs
-
-        # ---- deactivate broken / expired lines ----
-        if asc and (i - asc["created"] > TL_MAX_AGE or (i > asc["created"] and c[i] < asc_p)):
-            asc = None
-        if desc and (i - desc["created"] > TL_MAX_AGE or (i > desc["created"] and c[i] > desc_p)):
-            desc = None
-    return out
-
-
-# ═════════════════════════════════════════════
 # STRATEGY LOGIC  (bar-by-bar, same as Pine)
 # ═════════════════════════════════════════════
-def iter_signals(df: pd.DataFrame):
-    """Walk bar by bar (same as Pine). Yields (bar_index, [signals]) for every bar that has a signal."""
-    n = len(df)
+def trade_closed(pos, o: float, h: float, l: float) -> bool:
+    d, sl, tp = pos
+    if d * (o - sl) <= 0 or d * (o - tp) >= 0:
+        return True
+    return (l <= sl or h >= tp) if d == 1 else (h >= sl or l <= tp)
+
+
+def iter_signals(df: pd.DataFrame, symbol: str):
+    """Replay the candles like the Pine strategy (including its one open position).
+    Yields (bar_index, [signal]) for every bar where Pine would enter."""
     o, h, l, c = (df[k].values for k in ("open", "high", "low", "close"))
-    e9, e20, e200 = df["ema9"].values, df["ema20"].values, df["ema200"].values
-    atr, adx = df["atr"].values, df["adx"].values
-    tl_breaks = trendline_breaks(df)
+    ema, atr, adx = df["ema"].values, df["atr"].values, df["adx"].values
+    st, st_dir = df["st"].values, df["st_dir"].values
+    close_ms = df["close_time"].values
 
-    bull_run = False
-    bear_run = False
-    v4l_count = 0
-    v4s_count = 0
-    start = max(V4L_SLOPE_BARS, SLOPE_LOOKBACK, 2) + 2
+    sl_type, sl_limit = MAX_SL[symbol]
+    armed = {1: None, -1: None}      # bar where the pullback was seen
+    pos = None                       # (direction, sl, tp)
 
-    for i in range(start, n):
-        body = abs(c[i] - o[i])
-        upper_wick = h[i] - max(o[i], c[i])
-        lower_wick = min(o[i], c[i]) - l[i]
-        prev_red = c[i - 1] < o[i - 1]
-        prev_green = c[i - 1] > o[i - 1]
+    for i in range(50, len(df)):
+        if pos and trade_closed(pos, o[i], h[i], l[i]):
+            pos = None
 
-        bull_state = e9[i] > e20[i]
-        bear_state = e9[i] < e20[i]
-        bull_cross = e9[i] > e20[i] and e9[i - 1] <= e20[i - 1]
-        bear_cross = e9[i] < e20[i] and e9[i - 1] >= e20[i - 1]
+        d = 1 if st_dir[i] < 0 else -1
+        if st_dir[i] != st_dir[i - 1]:
+            armed = {1: None, -1: None}
 
-        # V4 crossover validity tracker
-        if bull_cross:
-            bull_run = c[i] >= e20[i]
-            bear_run = False
-            v4l_count = 0
-        elif bear_cross:
-            bear_run = c[i] <= e20[i]
-            bull_run = False
-            v4s_count = 0
-        else:
-            if c[i] < e20[i]:
-                bull_run = False
-            if c[i] > e20[i]:
-                bear_run = False
+        buf = atr[i] * TOUCH_BUFFER_ATR
+        near = l[i] <= ema[i] + buf and h[i] >= ema[i] - buf
+        if pos is None and near and d * (c[i - 1] - ema[i - 1]) > 0:
+            armed[d] = i
 
-        # filters
-        long_trend = (not USE_ANCHOR) or c[i] > e200[i]
-        short_trend = (not USE_ANCHOR) or c[i] < e200[i]
-        adx_ok = lambda m: (not USE_ADX) or adx[i] >= m  # noqa: E731
-        not_flat = lambda m: (not USE_FLAT) or abs(e20[i] - e20[i - SLOPE_LOOKBACK]) >= m * atr[i]  # noqa: E731
-        anchor_rising = (not V4L_SLOPE_ON) or e200[i] > e200[i - V4L_SLOPE_BARS]
+        for k in (1, -1):
+            if armed[k] is not None and (i - armed[k] > SETUP_EXPIRY or k != d or k * (c[i] - st[i]) <= 0):
+                armed[k] = None
 
-        v4l_filter = (not V4L_USE_FILTERS) or (long_trend and anchor_rising and adx_ok(V4L_ADX_MIN) and not_flat(V4L_MIN_MOVE))
-        v4s_filter = (not V4S_USE_FILTERS) or (short_trend and adx_ok(V4S_ADX_MIN) and not_flat(V4S_MIN_MOVE))
-        v3s_filter = (not V3S_USE_FILTERS) or (short_trend and adx_ok(V3S_ADX_MIN) and not_flat(V3S_MIN_MOVE))
-        v3l_filter = (not V3L_USE_FILTERS) or (long_trend and adx_ok(V3L_ADX_MIN) and not_flat(V3L_MIN_MOVE))
+        if pos:
+            continue
+        if USE_TIME_FILTER:
+            t = datetime.fromtimestamp((int(close_ms[i]) + 1) / 1000, TZ)
+            if BLOCK_START <= t.hour * 60 + t.minute < BLOCK_END:
+                continue
+        if USE_ADX and not adx[i] >= ADX_MIN:
+            continue
 
-        ready = {}
-        notes = {}
+        setup = armed[d] is not None or (ALLOW_BREAK_ENTRY and d * (c[i - 1] - ema[i - 1]) <= 0)
+        touched = (l[i] <= ema[i] <= h[i]) or (l[i - 1] <= ema[i - 1] <= h[i - 1])
+        rng = h[i] - l[i]
+        if not (setup and touched and rng > 0):
+            continue
+        close_pos = (c[i] - l[i]) / rng if d == 1 else (h[i] - c[i]) / rng
+        strong = (d * (c[i] - o[i]) > 0
+                  and abs(c[i] - o[i]) / rng * 100 >= MIN_BODY_PCT
+                  and close_pos * 100 >= CLOSE_STRENGTH_PCT
+                  and rng >= atr[i] * MIN_RANGE_ATR)
+        if not (strong and d * (c[i] - ema[i]) > 0):
+            continue
 
-        # ---- V4 LONG ----
-        if ENABLE_V4_LONG:
-            buf = V4L_TOUCH_ATR * atr[i]
-            touch = l[i] <= e20[i] + buf and h[i] >= e20[i] - buf
-            strict = ((not V4L_PREV_COLOR or prev_red)
-                      and (not V4L_CLOSE_BREAK or c[i] > h[i - 1])
-                      and (not V4L_WICK_RULE or body > upper_wick))
-            cond = (bull_state and bull_run and v4l_count < V4L_MAX_ENTRIES and not bull_cross
-                    and v4l_filter and touch and c[i] > e9[i] and c[i] > o[i] and strict)
-            sl = l[i] - V4L_SL_BUF
-            risk = c[i] - sl
-            if cond and risk > 0 and risk >= V4L_MIN_RISK * atr[i] and risk <= V4L_MAX_RISK * atr[i]:
-                ready["V4_LONG"] = ("LONG", "V4 Long", c[i], sl, c[i] + risk * V4L_RR)
+        sl = st[i] - d * atr[i] * SL_BUF_ATR
+        risk = d * (c[i] - sl)
+        max_risk = sl_limit if sl_type == "points" else c[i] * sl_limit / 100
+        if not 0.01 < risk <= max_risk:
+            continue
 
-        # ---- V4 SHORT ----
-        if ENABLE_V4_SHORT:
-            buf = V4S_TOUCH_ATR * atr[i]
-            touch = h[i] >= e20[i] - buf and l[i] <= e20[i] + buf
-            strict = ((not V4S_PREV_COLOR or prev_green)
-                      and (not V4S_CLOSE_BREAK or c[i] < l[i - 1])
-                      and (not V4S_WICK_RULE or body > lower_wick))
-            cond = (bear_state and bear_run and v4s_count < V4S_MAX_ENTRIES and not bear_cross
-                    and v4s_filter and touch and c[i] < e9[i] and c[i] < o[i] and strict)
-            sl = h[i] + V4S_SL_BUF
-            risk = sl - c[i]
-            if cond and risk > 0 and risk >= V4S_MIN_RISK * atr[i] and risk <= V4S_MAX_RISK * atr[i]:
-                ready["V4_SHORT"] = ("SHORT", "V4 Short", c[i], sl, c[i] - risk * V4S_RR)
-
-        # ---- V3 SHORT ----
-        if ENABLE_V3_SHORT:
-            buf = V3S_BUFFER_ATR * atr[i - 1]
-            t9 = l[i - 1] <= e9[i - 1] + buf and h[i - 1] >= e9[i - 1] - buf
-            t20 = l[i - 1] <= e20[i - 1] + buf and h[i - 1] >= e20[i - 1] - buf
-            cond = (bear_state and v3s_filter and prev_green and (t9 or t20)
-                    and c[i] < o[i] and c[i] < e9[i] and c[i] < l[i - 1] and body > lower_wick)
-            sl = h[i - 1] + V3S_SL_BUF
-            risk = sl - c[i]
-            if cond and risk > 0 and risk >= V3S_MIN_RISK * atr[i] and risk <= V3S_MAX_RISK * atr[i]:
-                ready["V3_SHORT"] = ("SHORT", "V3 Short", c[i], sl, c[i] - risk * V3S_RR)
-
-        # ---- V3 LONG ----
-        if ENABLE_V3_LONG:
-            buf = V3L_BUFFER_ATR * atr[i - 1]
-            t9 = l[i - 1] <= e9[i - 1] + buf and h[i - 1] >= e9[i - 1] - buf
-            t20 = l[i - 1] <= e20[i - 1] + buf and h[i - 1] >= e20[i - 1] - buf
-            cond = (bull_state and v3l_filter and prev_red and (t9 or t20)
-                    and c[i] > o[i] and c[i] > e9[i] and c[i] > h[i - 1] and body > upper_wick)
-            sl = l[i - 1] - V3L_SL_BUF
-            risk = c[i] - sl
-            if cond and risk > 0 and risk >= V3L_MIN_RISK * atr[i] and risk <= V3L_MAX_RISK * atr[i]:
-                ready["V3_LONG"] = ("LONG", "V3 Long", c[i], sl, c[i] + risk * V3L_RR)
-
-        # ---- same-candle priority ----
-        picks = {}
-        if "V4_LONG" in ready and "V3_LONG" in ready:
-            if LONG_PRIORITY == "V4":
-                picks["V4_LONG"] = ready["V4_LONG"]
-            elif LONG_PRIORITY == "V3":
-                picks["V3_LONG"] = ready["V3_LONG"]
-        else:
-            for k in ("V4_LONG", "V3_LONG"):
-                if k in ready:
-                    picks[k] = ready[k]
-        if "V4_SHORT" in ready and "V3_SHORT" in ready:
-            if SHORT_PRIORITY == "V4":
-                picks["V4_SHORT"] = ready["V4_SHORT"]
-            elif SHORT_PRIORITY == "V3":
-                picks["V3_SHORT"] = ready["V3_SHORT"]
-        else:
-            for k in ("V4_SHORT", "V3_SHORT"):
-                if k in ready:
-                    picks[k] = ready[k]
-
-        # trendline signals are independent of the EMA models (never suppressed by priority)
-        for k, v in tl_breaks.get(i, {}).items():
-            picks[k] = v[:5]
-            notes[k] = v[5]
-
-        if "V4_LONG" in picks:
-            v4l_count += 1
-        if "V4_SHORT" in picks:
-            v4s_count += 1
-
-        if picks:
-            out = []
-            for key, (side, name, entry, sl, tp) in picks.items():
-                out.append({"key": key, "side": side, "model": name,
-                            "entry": entry, "sl": sl, "tp": tp,
-                            "open_time": int(df["open_time"].iloc[i]),
-                            "note": notes.get(key, "")})
-            yield i, out
+        tp = c[i] + d * risk * RR
+        pos = (d, sl, tp)
+        armed = {1: None, -1: None}
+        yield i, [{"key": "ST_LONG" if d == 1 else "ST_SHORT",
+                   "side": "LONG" if d == 1 else "SHORT",
+                   "model": MODEL_LONG if d == 1 else MODEL_SHORT,
+                   "entry": c[i], "sl": sl, "tp": tp,
+                   "open_time": int(df["open_time"].iloc[i])}]
 
 
-def evaluate(df: pd.DataFrame) -> list[dict]:
+def evaluate(df: pd.DataFrame, symbol: str) -> list[dict]:
     """Signals on the LAST closed bar only (used by the live scanner)."""
     last = len(df) - 1
-    for i, sigs in iter_signals(df):
+    for i, sigs in iter_signals(df, symbol):
         if i == last:
             return sigs
     return []
+
+
+def size_lines(symbol: str, entry: float, sl: float) -> str:
+    """Position size so that hitting SL costs RISK_USD."""
+    coin = symbol.replace("USDT", "")
+    per_coin = abs(entry - sl)
+    if INCLUDE_FEES:
+        per_coin += (entry + sl) * FEE_PCT / 100
+    qty = RISK_USD / per_coin
+    lot = LOT_SIZE.get(symbol)
+    if lot:
+        lots = int(qty / lot + 1e-9)
+        qty = lots * lot
+        size = f"Lots: {lots}  ({qty:g} {coin})"
+    else:
+        step = 10 ** QTY_DECIMALS
+        qty = int(qty * step + 1e-9) / step
+        size = f"Qty: {qty:.{QTY_DECIMALS}f} {coin}"
+    if qty <= 0:
+        return f"Size: SL too wide for ${RISK_USD:g} risk, skip this trade"
+    fees = "incl. fees" if INCLUDE_FEES else "before fees"
+    return (f"SL points: {abs(entry - sl):,.2f}\n"
+            f"{size}\n"
+            f"Loss at SL: ${qty * per_coin:.2f} ({fees})")
 
 
 # ═════════════════════════════════════════════
@@ -629,7 +451,7 @@ def check_open_trades(symbol: str, df: pd.DataFrame, state: dict) -> None:
 def scan_symbol(symbol: str, state: dict) -> None:
     try:
         df = fetch_candles(symbol)
-        if len(df) < ANCHOR_LEN + 50:
+        if len(df) < 300:
             raise RuntimeError(f"Not enough candles ({len(df)})")
         df = add_indicators(df)
         fail_count[symbol] = 0
@@ -646,7 +468,7 @@ def scan_symbol(symbol: str, state: dict) -> None:
     check_open_trades(symbol, df, state)
 
     # 2) look for new setups on the last closed candle
-    signals = evaluate(df)
+    signals = evaluate(df, symbol)
     close_ms = int(df["close_time"].iloc[-1]) + 1
     log.info("%s scanned | candle close %s | close %.2f | signals: %s",
              symbol, fmt_time(close_ms, "%H:%M"), last_price[symbol],
@@ -657,6 +479,8 @@ def scan_symbol(symbol: str, state: dict) -> None:
         tid = f"{symbol}|{s['key']}|{s['open_time']}"
         if tid in known:
             continue  # already alerted for this candle
+        if any(t["symbol"] == symbol and t["status"] == "OPEN" for t in state["trades"]):
+            continue  # one open trade per pair, like the Pine strategy
         risk = abs(s["entry"] - s["sl"])
         rr = abs(s["tp"] - s["entry"]) / risk if risk > 0 else 0.0
         state["trades"].append({
@@ -675,8 +499,9 @@ def scan_symbol(symbol: str, state: dict) -> None:
             msg += (f"\nEntry: {fmt_price(s['entry'])}\n"
                     f"SL: {fmt_price(s['sl'])}\n"
                     f"TP: {fmt_price(s['tp'])}")
-        if s.get("note"):
-            msg += f"\n{s['note']}"
+        msg += "\n" + size_lines(symbol, s["entry"], s["sl"])
+        if TEST_NOTE:
+            msg += f"\n{TEST_NOTE}"
         send_telegram(msg)
         today = datetime.now(TZ).strftime("%Y-%m-%d")
         sd = state.setdefault("signals_today", {})
@@ -688,7 +513,7 @@ def scan_symbol(symbol: str, state: dict) -> None:
 # ═════════════════════════════════════════════
 # DAILY / WEEKLY REPORTS
 # ═════════════════════════════════════════════
-MODEL_NAMES = ["V4 Long", "V4 Short", "V3 Long", "V3 Short", "TL Long", "TL Short"]
+MODEL_NAMES = [MODEL_LONG, MODEL_SHORT]
 
 
 def day_range(d0: date, d1: date) -> tuple:
@@ -756,7 +581,7 @@ def daily_report(state: dict, day: date) -> str:
              f"Net result: {fmt_r(s['net'])}", "",
              "By pair:"]
     lines += group_lines(setups, closed, lambda t: t["symbol"], SYMBOLS)
-    lines += ["", "By model:"]
+    lines += ["", "Long vs Short:"]
     lines += group_lines(setups, closed, lambda t: t["model"], MODEL_NAMES)
     lines += [""] + open_lines(state)
     lines += ["", "Closed = trades that hit TP/SL that day (may include setups from earlier days)."]
@@ -795,10 +620,8 @@ def weekly_report(state: dict, week_start: date) -> str:
              f"Longest losing streak: {best}", "",
              "By pair:"]
     lines += group_lines(setups, closed, lambda t: t["symbol"], SYMBOLS)
-    lines += ["", "By model:"]
-    lines += group_lines(setups, closed, lambda t: t["model"], MODEL_NAMES)
     lines += ["", "Long vs Short:"]
-    lines += group_lines(setups, closed, lambda t: t["side"], ["LONG", "SHORT"])
+    lines += group_lines(setups, closed, lambda t: t["model"], MODEL_NAMES)
     lines += ["", "Day by day:"]
     for i in range(7):
         d = week_start + timedelta(days=i)
@@ -996,7 +819,7 @@ def main() -> None:
     init_reports(state)
     save_state(state)
 
-    send_telegram(f"🚀 EMA scanner STARTED\n"
+    send_telegram(f"🚀 EMA + Supertrend V5 scanner STARTED\n"
                   f"Pairs: {', '.join(SYMBOLS)}\n"
                   f"Timeframe: {INTERVAL}\n"
                   f"Open trades being tracked: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}\n"
