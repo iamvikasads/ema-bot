@@ -83,3 +83,6 @@ journalctl -u ema-bot -f                 # live logs
 All settings are constants at the top of bot.py.
 
 Max SL: BTCUSDT 800 points, ETHUSDT 1.7% of price (MAX_SL).
+
+## V10 upgrade
+Run `python bot.py` with the existing .env. Send /start in a private Telegram chat whose ID is configured in .env. BTC/ETH price alerts are one-shot, either direction, using consecutive closed candle prices. Clear My Alerts removes only your alerts. Stop any other process polling the same token; disable any Telegram webhook first. Market source remains Binance spot. V10 uses screenshot overrides: IST block on, EMA break off, event block off, TP from original stop, S/R widening and close-based soft stop plus hard stop. Quantity uses hard stop. Existing state is retained; old trades retain their original stop. Reports use hard-stop risk as R and exclude fees. Intrabar fills are approximate, with hard stop preferred if both TP and hard stop touch. Rolling 1000-bar replay can differ from TradingView history. No live orders. No live API or TradingView parity test performed.

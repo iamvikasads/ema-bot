@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-EMA + Supertrend V5 scanner (BTCUSDT + ETHUSDT, 15m)
-Python port of the TradingView strategy "EMA + Supertrend Pullback Strategy V5".
+EMA + Supertrend V10 scanner (BTCUSDT + ETHUSDT, 15m)
+Python port of the TradingView strategy "EMA + Supertrend Pullback Strategy V10".
 
 - Scans every closed 15m candle, 24x7
 - Sends a Telegram alert (entry / SL / TP) when a setup forms, one open trade per pair
@@ -61,7 +61,7 @@ BINANCE_URLS = [
     "https://data-api.binance.vision",
 ]
 
-# --- EMA + Supertrend V5 (same values as your TradingView inputs) ---
+# --- EMA + Supertrend V10 (same values as your TradingView inputs) ---
 MODEL_LONG, MODEL_SHORT = "EMA-ST Long", "EMA-ST Short"
 EMA_LEN = 20
 ST_ATR_LEN, ST_FACTOR = 10, 3.0
@@ -72,7 +72,7 @@ SETUP_EXPIRY = 3              # candles a pullback setup stays valid
 MIN_BODY_PCT = 55.0
 MIN_RANGE_ATR = 0.5
 CLOSE_STRENGTH_PCT = 70.0
-ALLOW_BREAK_ENTRY = True      # EMA break entry
+ALLOW_BREAK_ENTRY = False      # EMA break entry
 USE_ADX, ADX_MIN = True, 20.0
 
 RR = 1.2
@@ -81,7 +81,7 @@ SL_BUF_ATR = 0.1              # SL = Supertrend -/+ ATR x this
 # 800 points would never filter anything on ETH.
 MAX_SL = {"BTCUSDT": ("points", 800.0), "ETHUSDT": ("pct", 1.7)}
 
-USE_TIME_FILTER = False       # OFF, same as your TradingView settings
+USE_TIME_FILTER = True       # ON, screenshot settings
 BLOCK_START, BLOCK_END = 8 * 60, 12 * 60 + 30   # IST minutes, used only if filter is ON
 
 # --- position size ---
@@ -274,8 +274,19 @@ def iter_signals(df: pd.DataFrame, symbol: str):
     armed = {1: None, -1: None}      # bar where the pullback was seen
     pos = None                       # (direction, sl, tp)
 
-    for i in range(50, len(df)):
-        if pos and trade_closed(pos, o[i], h[i], l[i]):
+    supports, resistances = [], []
+    for i in range(3, len(df)):
+        j = i - 3
+        if j >= 10:
+            if l[j] <= min(l[j-10:i+1]) and l[j] < min(l[j+1:i+1]):
+                supports = (supports + [l[j]])[-10:]
+            if h[j] >= max(h[j-10:i+1]) and h[j] > max(h[j+1:i+1]):
+                resistances = (resistances + [h[j]])[-10:]
+        supports = [v for v in supports if c[i] >= v]
+        resistances = [v for v in resistances if c[i] <= v]
+        if i < 50:
+            continue
+        if pos and (trade_closed(pos[:3], o[i], h[i], l[i]) or pos[0] * (c[i] - pos[3]) < 0):
             pos = None
 
         d = 1 if st_dir[i] < 0 else -1
@@ -319,13 +330,22 @@ def iter_signals(df: pd.DataFrame, symbol: str):
         if not 0.01 < risk <= max_risk:
             continue
 
+        if d * (c[i] - ema[i]) > atr[i]:
+            continue
         tp = c[i] + d * risk * RR
-        pos = (d, sl, tp)
+        levels = ([min(l[i-19:i+1])] + supports) if d == 1 else ([max(h[i-19:i+1])] + resistances)
+        soft = sl
+        for level in levels:
+            candidate = level - d * atr[i] * 0.5
+            if d * (soft - candidate) > 0 and d * (sl - candidate) <= atr[i] * 1.5 and d * (c[i] - candidate) <= max_risk:
+                soft = candidate
+        sl = soft - d * atr[i] * 0.6
+        pos = (d, sl, tp, soft)
         armed = {1: None, -1: None}
         yield i, [{"key": "ST_LONG" if d == 1 else "ST_SHORT",
                    "side": "LONG" if d == 1 else "SHORT",
                    "model": MODEL_LONG if d == 1 else MODEL_SHORT,
-                   "entry": c[i], "sl": sl, "tp": tp,
+                   "entry": c[i], "sl": sl, "soft": soft, "tp": tp,
                    "open_time": int(df["open_time"].iloc[i])}]
 
 
@@ -419,13 +439,14 @@ def check_open_trades(symbol: str, df: pd.DataFrame, state: dict) -> None:
         for row in later.itertuples(index=False):
             hit_sl = row.low <= t["sl"] if is_long else row.high >= t["sl"]
             hit_tp = row.high >= t["tp"] if is_long else row.low <= t["tp"]
-            if not (hit_sl or hit_tp):
+            soft_hit = "soft" in t and (row.close < t["soft"] if is_long else row.close > t["soft"])
+            if not (hit_sl or hit_tp or soft_hit):
                 continue
 
-            result = "SL" if hit_sl else "TP"   # both in same candle -> SL (conservative)
+            result = "SL" if hit_sl or (soft_hit and not hit_tp) else "TP"   # both in same candle -> SL (conservative)
             both = hit_sl and hit_tp
-            exit_price = t["sl"] if result == "SL" else t["tp"]
-            r = -1.0 if result == "SL" else float(t["rr"])
+            exit_price = (t["sl"] if hit_sl else row.close) if result == "SL" else t["tp"]
+            r = (exit_price - t["entry"]) * (1 if is_long else -1) / abs(t["entry"] - t["sl"])
             pct = (exit_price - t["entry"]) / t["entry"] * 100 * (1 if is_long else -1)
             close_ms = int(row.close_time) + 1
             t.update(status=result, close_time=close_ms, close_price=float(exit_price), r=round(r, 2))
@@ -463,6 +484,7 @@ def scan_symbol(symbol: str, state: dict) -> None:
         return
 
     last_price[symbol] = float(df["close"].iloc[-1])
+    extra_scan(symbol, df, state)
 
     # 1) update trades that are already open (TP / SL check on closed candles)
     check_open_trades(symbol, df, state)
@@ -485,7 +507,7 @@ def scan_symbol(symbol: str, state: dict) -> None:
         rr = abs(s["tp"] - s["entry"]) / risk if risk > 0 else 0.0
         state["trades"].append({
             "id": tid, "symbol": symbol, "key": s["key"], "model": s["model"], "side": s["side"],
-            "entry": float(s["entry"]), "sl": float(s["sl"]), "tp": float(s["tp"]), "rr": round(rr, 2),
+            "entry": float(s["entry"]), "soft": float(s["soft"]), "sl": float(s["sl"]), "tp": float(s["tp"]), "rr": round(rr, 2),
             "open_time": int(s["open_time"]), "entry_time": close_ms,
             "status": "OPEN", "close_time": None, "close_price": None, "r": None,
         })
@@ -819,7 +841,7 @@ def main() -> None:
     init_reports(state)
     save_state(state)
 
-    send_telegram(f"🚀 EMA + Supertrend V5 scanner STARTED\n"
+    send_telegram(f"🚀 EMA + Supertrend V10 scanner STARTED\n"
                   f"Pairs: {', '.join(SYMBOLS)}\n"
                   f"Timeframe: {INTERVAL}\n"
                   f"Open trades being tracked: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}\n"
@@ -833,7 +855,8 @@ def main() -> None:
         while not stop_event.is_set():
             target = next_scan_ts()
             while not stop_event.is_set() and time.time() < target:
-                stop_event.wait(min(30, max(0.5, target - time.time())))
+                poll_commands(state)
+                stop_event.wait(min(2, max(0.1, target - time.time())))
             if stop_event.is_set():
                 break
 
@@ -855,6 +878,14 @@ def main() -> None:
                           f"Uptime: {uptime_str()}")
             log.info("Bot stopped")
 
+
+from extras import structure_events, telegram_poll, scan_extras
+
+def poll_commands(state):
+    telegram_poll(state, TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, save_state)
+
+def extra_scan(symbol, df, state):
+    scan_extras(symbol, df, state, TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, save_state)
 
 if __name__ == "__main__":
     main()
