@@ -37,6 +37,10 @@ load_dotenv(BASE_DIR / ".env")
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 # several people: TELEGRAM_CHAT_ID=111111111,222222222 in .env
 TELEGRAM_CHAT_IDS = [c.strip() for c in os.getenv("TELEGRAM_CHAT_ID", "").replace(";", ",").split(",") if c.strip()]
+# News reminders use their own clock/cache; trading alerts are unaffected.
+NEWS_ALERTS_ENABLED = os.getenv("NEWS_ALERTS_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+# Enable sending calendar data to groups only if you have distribution permission.
+NEWS_SHARE_GROUPS = os.getenv("NEWS_SHARE_GROUPS", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 SYMBOLS = ["BTCUSDT", "ETHUSDT"]
 INTERVAL = "15m"
@@ -888,6 +892,10 @@ def main() -> None:
                   f"Time: {datetime.now(TZ):%d %b %H:%M} IST")
     log.info("Bot started")
 
+    if NEWS_ALERTS_ENABLED:
+        start_news_worker(stop_event, BASE_DIR / "news_state.json",
+                          TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, NEWS_SHARE_GROUPS)
+
     # no scan at startup: wait for the next 15m candle close
     show_next_scan()
 
@@ -920,6 +928,7 @@ def main() -> None:
 
 
 from extras import structure_events, telegram_poll, scan_extras
+from news_alerts import start_news_worker
 
 def poll_commands(state):
     telegram_poll(state, TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, save_state)

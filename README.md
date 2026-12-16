@@ -52,6 +52,41 @@ signal tracking; both SL and TP in one candle are counted as SL.
 - Daily and weekly reports, 09:00 and 21:00 IST heartbeats, periodic cleanup.
 - Signal messages no longer include the test-signal disclaimer.
 
+## USD red-folder news reminders
+
+- Uses Forex Factory's weekly calendar JSON export:
+  https://nfs.faireconomy.media/ff_calendar_thisweek.json
+- Strict filter: country USD and impact High. Other currencies, medium/low
+  impact, holidays, explicitly unscheduled events and unlabeled local
+  midnight placeholders are ignored.
+- Sends a reminder 15 minutes before each timed release, displaying the
+  title, scheduled IST date/time and a calendar link. If the bot starts
+  during the final 15 minutes, sends a reminder with the remaining time.
+  Never sends a new reminder after the scheduled release.
+- Dedicated worker checks the cached schedule every 5 seconds without
+  changing market scanning, EMA/ST, BOS/CHoCH, or custom price alerts.
+  Downloads the weekly calendar at most once per hour, including failed
+  attempts. A recent cache can bridge a temporary failure; data older than
+  two hours is not used for alerts.
+- Successful deliveries are recorded per event and per destination in
+  news_state.json, so normal restarts do not duplicate alerts. Failed
+  sends can retry every 60 seconds, before the event.
+- Enabled by default for configured personal chat IDs. Forex Factory
+  restricts republication/redistribution of its calendar data:
+  https://www.forexfactory.com/notices
+  Group sharing is OFF by default. Only if you have permission to
+  distribute the calendar data, set NEWS_SHARE_GROUPS=true in .env.
+  Existing trading alerts can still go to your configured groups.
+- Set NEWS_ALERTS_ENABLED=false in .env to turn off only news reminders.
+  Neither variable is required for the default behavior.
+
+The news feature is informational only: it does not block entries,
+change signals, calculate release outcomes or place trades. The feed is
+weekly, refreshes may lag and event times can change; near a weekly
+rollover or during outages an alert may be missed. Check the calendar
+itself for updates. Live access to the feed and Telegram delivery need to
+be checked on the VM.
+
 ## Fresh installation
 
 Create a Telegram bot using BotFather and send it /start. Configure the
@@ -67,7 +102,7 @@ python3 -m venv venv
 cp .env.example .env
 nano .env
 chmod 600 .env
-./venv/bin/python -m unittest -v test_bot
+./venv/bin/python -m unittest -v test_bot test_news
 ```
 
 On the existing Oracle VM, the project is /home/ubuntu/ema_bot and the
@@ -87,14 +122,15 @@ starts five seconds after the next scheduled 15-minute close.
 
 ## Upgrade an existing installation
 
-Replace bot.py, extras.py, README.md and test_bot.py with the new versions.
-Commit those four files and push. Leave .env, state.json, logs and the virtual
-environment out of Git. On the VM:
+Replace bot.py, news_alerts.py, test_news.py, README.md, .gitignore and
+.env.example with the new versions. Leave extras.py and test_bot.py in place
+(they are unchanged). Commit the six updated files and push. Leave .env,
+state.json, news_state.json, logs and the virtual environment out of Git. On the VM:
 
 ```bash
 cd ~/ema_bot
 git pull --ff-only
-./venv/bin/python -m unittest -v test_bot
+./venv/bin/python -m unittest -v test_bot test_news
 sudo systemctl restart ema-bot
 sudo systemctl status ema-bot --no-pager
 ```
@@ -104,11 +140,13 @@ and .env to retain chat credentials, open trade tracking and price alerts.
 
 ## Verification and limitations
 
-Run `python -m unittest -v test_bot` with dependencies installed for the
+Run `python -m unittest -v test_bot test_news` with dependencies installed for the
 offline regression tests. These verify screenshot settings, long and short
 entries, stop and TP distances, completed-hour alignment, ADX, no
 future-candle leakage, message format, deduplication, price-crossing
-behavior and compatibility with existing trades.
+behavior and compatibility with existing trades. News tests verify USD/High
+filtering, IST and DST conversions, reminder timing, cached refresh limits,
+restart deduplication, multiple events, retries, group opt-in and stale feeds.
 
 Binance spot candles, a rolling 1000-bar history, indicator warmup and
 intrabar fill assumptions may differ from TradingView chart data and

@@ -5,3 +5,5 @@ results/
 state.json
 venv/
 __pycache__/
+news_state.json
+news_state.json.tmp
