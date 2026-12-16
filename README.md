@@ -1,88 +1,116 @@
-\# EMA Combined Scanner Bot (BTCUSDT + ETHUSDT, 15m)
+# EMA + Supertrend V5 Telegram Bot
 
+BTCUSDT and ETHUSDT, Binance spot, closed 15-minute candles. Alerts only; no real orders.
 
+## Strategy configuration (16 December 2026)
 
-\## 1. Telegram setup (2 min)
+Matches the supplied EMA-ST-V5 Pine strategy with screenshot overrides.
 
-1\. Open Telegram -> @BotFather -> /newbot -> copy the token.
+| Setting | Value |
+|---|---|
+| EMA | 20 |
+| Supertrend ATR length / factor | 10 / 3 |
+| ATR length | 14 |
+| EMA approach buffer | 0.1 ATR |
+| Pullback expiry | 3 candles |
+| Minimum body / candle range / strong close | 55% / 0.5 ATR / 70% |
+| Previous candle breakout | Off |
+| EMA slope filter (lookback 5) | Off |
+| ADX (14,14), minimum 20 | On |
+| Previous closed 1H EMA 50 filter | On |
+| EMA break entry | Off |
+| Risk reward | 1:1.2 |
+| SL beyond Supertrend | 0.1 ATR |
+| Maximum SL | 800 price points for both BTC and ETH |
+| Maximum SL percentage filter (2%) | Off |
+| IST time filter (08:00–12:30) | Off |
 
-2\. Send any message to your new bot.
+A buy requires the bullish Supertrend, a valid pullback and exact EMA
+touch on the signal or preceding candle, a strong bullish candle closing
+above EMA, ADX >= 20, and the previous completed hourly close above its EMA 50.
+Sell rules are reversed. The hourly context is computed from complete
+groups of 15-minute candles and mapped to the preceding hour by each
+15-minute candle's opening time. No extra market fetch is needed for the
+hourly filter.
 
-3\. Open https://api.telegram.org/bot<TOKEN>/getUpdates -> copy `chat.id`.
+New trades use a single normal SL and TP. V10 S/R widening, extra hard
+stop, soft stop and maximum EMA-distance filter are removed. Saved V10
+trades retain their original levels, including soft stops, until closed.
+The existing $30 risk-based quantity calculation (including estimated
+fees) remains unchanged. Reports use R before fees. This is simulated
+signal tracking; both SL and TP in one candle are counted as SL.
 
+## Telegram features retained
 
+- Bullish and bearish BOS/CHoCH alerts (existing logic).
+- BTC and ETH price alerts, triggered once on either direction of a
+  crossing by consecutive 15-minute candle closes; wicks alone do not trigger.
+- Send /start or /menu for the keyboard. Select BTC Price Alert or ETH
+  Price Alert; the bot replies only with /cancel. Enter the desired positive
+  numeric price to save, or send /cancel to exit.
+- My Alerts and Clear My Alerts.
+- Daily and weekly reports, 09:00 and 21:00 IST heartbeats, periodic cleanup.
+- Signal messages no longer include the test-signal disclaimer.
 
-\## 2. Oracle Cloud Free Tier VM
+## Fresh installation
 
-\- Create an "Always Free" VM (Ubuntu 22.04/24.04, AMD Micro or ARM Ampere).
+Create a Telegram bot using BotFather and send it /start. Configure the
+token and authorized private chat ID(s) in .env (comma separated if multiple).
+Never commit this file or credentials.
 
-\- IMPORTANT: choose a NON-US home region (Mumbai / Singapore / Frankfurt etc.).
-
-&#x20; Binance blocks US IPs (HTTP 451).
-
-\- SSH in, then:
-
-
+On Ubuntu, within the project directory:
 
 ```bash
-
-sudo apt update \&\& sudo apt install -y python3-venv python3-pip
-
-mkdir -p \~/ema\_bot \&\& cd \~/ema\_bot
-
-\# upload bot.py, requirements.txt, .env.example, ema-bot.service here (scp / WinSCP)
-
+sudo apt update && sudo apt install -y python3-venv python3-pip git
 python3 -m venv venv
-
 ./venv/bin/pip install -r requirements.txt
-
-cp .env.example .env \&\& nano .env        # paste token + chat id
-
-./venv/bin/python bot.py                 # test run, Ctrl+C to stop (you get START and STOP msgs)
-
+cp .env.example .env
+nano .env
+chmod 600 .env
+./venv/bin/python -m unittest -v test_bot
 ```
 
-
-
-\## 3. Run 24x7 with systemd
+On the existing Oracle VM, the project is /home/ubuntu/ema_bot and the
+service runs under ubuntu:
 
 ```bash
-
 sudo cp ema-bot.service /etc/systemd/system/
-
-\# if your Linux user is not "ubuntu", edit User= and paths in the file first
-
 sudo systemctl daemon-reload
-
 sudo systemctl enable --now ema-bot
-
-sudo systemctl status ema-bot
-
-journalctl -u ema-bot -f                 # live logs
-
+sudo systemctl status ema-bot --no-pager
+sudo journalctl -u ema-bot -f
 ```
 
-\- `systemctl stop ema-bot`    -> "STOPPED" message
+Do not run multiple processes using the same Telegram token. The bot polls
+Telegram for button/command handling between the scans. Market scanning
+starts five seconds after the next scheduled 15-minute close.
 
-\- `systemctl restart ema-bot` -> "STOPPED" then "STARTED"
+## Upgrade an existing installation
 
-\- VM reboot / crash -> auto-restarts, sends "STARTED"
+Replace bot.py, extras.py, README.md and test_bot.py with the new versions.
+Commit those four files and push. Leave .env, state.json, logs and the virtual
+environment out of Git. On the VM:
 
+```bash
+cd ~/ema_bot
+git pull --ff-only
+./venv/bin/python -m unittest -v test_bot
+sudo systemctl restart ema-bot
+sudo systemctl status ema-bot --no-pager
+```
 
+No dependency or service-file changes are required. Preserve state.json
+and .env to retain chat credentials, open trade tracking and price alerts.
 
-## What it does
+## Verification and limitations
 
-- Scans 5 seconds after every 15m candle close
-- Strategy: EMA + Supertrend V5 only (EMA 20, Supertrend 10/3, ADX 20, EMA break entry, RR 1.2, no time filter)
-- One open trade per pair; TP / SL hits are reported
-- Heartbeats at 09:00 and 21:00 IST, daily and weekly reports
-- Alerts only, no orders are placed
+Run `python -m unittest -v test_bot` with dependencies installed for the
+offline regression tests. These verify screenshot settings, long and short
+entries, stop and TP distances, completed-hour alignment, ADX, no
+future-candle leakage, message format, deduplication, price-crossing
+behavior and compatibility with existing trades.
 
-## Change settings
-
-All settings are constants at the top of bot.py.
-
-Max SL: BTCUSDT 800 points, ETHUSDT 1.7% of price (MAX_SL).
-
-## V10 upgrade
-Run `python bot.py` with the existing .env. Send /start in a private Telegram chat whose ID is configured in .env. BTC/ETH price alerts are one-shot, either direction, using consecutive closed candle prices. Clear My Alerts removes only your alerts. Stop any other process polling the same token; disable any Telegram webhook first. Market source remains Binance spot. V10 uses screenshot overrides: IST block on, EMA break off, event block off, TP from original stop, S/R widening and close-based soft stop plus hard stop. Quantity uses hard stop. Existing state is retained; old trades retain their original stop. Reports use hard-stop risk as R and exclude fees. Intrabar fills are approximate, with hard stop preferred if both TP and hard stop touch. Rolling 1000-bar replay can differ from TradingView history. No live orders. No live API or TradingView parity test performed.
+Binance spot candles, a rolling 1000-bar history, indicator warmup and
+intrabar fill assumptions may differ from TradingView chart data and
+strategy performance. Live Binance/Telegram integration and exact
+TradingView candle-by-candle parity have not been tested.

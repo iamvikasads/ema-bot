@@ -54,7 +54,7 @@ def telegram_poll(state,token,allowed,save):
                 if text in ('/start','/menu','/cancel'):
                     pending.pop(chat,None); send(token,chat,'15M alerts menu. Choose a button.',True)
                 elif text in ('BTC Price Alert','ETH Price Alert'):
-                    pending[chat]=text[:3]+'USDT'; send(token,chat,'Enter target price in USDT, e.g. 95000. Either crossing direction triggers once. /cancel to cancel.')
+                    pending[chat]=text[:3]+'USDT'; send(token,chat,'/cancel')
                 elif text=='My Alerts':
                     send(token,chat,'\n'.join(f"{a['symbol']}: {a['price']:g}" for a in alerts) or 'No active price alerts.',True)
                 elif text=='Clear My Alerts':
