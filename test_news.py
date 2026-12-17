@@ -174,5 +174,86 @@ class NewsMonitorTests(unittest.TestCase):
         self.fetch.assert_called_once()
         self.deliver.assert_not_called()
 
+class NewsDigestTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path=Path(self.tmp.name)/"news_state.json"
+        self.now=self.ts("2026-12-18T08:59:59+05:30")
+        self.events=[
+            {"title":"Morning already released","at":int(self.ts("2026-12-18T08:00:00+05:30"))},
+            {"title":"Evening release","at":int(self.ts("2026-12-18T18:00:00+05:30"))},
+            {"title":"Late release","at":int(self.ts("2026-12-18T23:30:00+05:30"))},
+            {"title":"Overnight release","at":int(self.ts("2026-12-19T04:00:00+05:30"))},
+            {"title":"Tomorrow later","at":int(self.ts("2026-12-19T10:00:00+05:30"))}]
+        self.fetch=Mock(return_value=self.events)
+        self.deliver=Mock(return_value=True)
+
+    @staticmethod
+    def ts(iso):
+        return datetime.fromisoformat(iso).timestamp()
+
+    def monitor(self,groups=False):
+        return news.NewsMonitor(self.path,"fake",["123","-100456"],groups,
+                                lambda:self.now,self.fetch,self.deliver)
+
+    def test_morning_digest_and_individual_reminder_independent(self):
+        m=self.monitor()
+        m.tick()
+        self.deliver.assert_not_called()
+        self.now+=1
+        m.tick()
+        self.deliver.assert_called_once()
+        text=self.deliver.call_args.args[2]
+        self.assertIn("Evening release",text)
+        self.assertIn("Late release",text)
+        self.assertNotIn("Morning already released",text)
+        self.assertNotIn("Overnight release",text)
+        self.assertEqual(self.deliver.call_args.args[1],"123")
+        self.monitor().tick()
+        self.deliver.assert_called_once()
+        self.now=self.ts("2026-12-18T17:45:00+05:30")
+        m=self.monitor()
+        m.tick()
+        self.assertEqual(self.deliver.call_count,2)
+        self.assertIn("~15 minutes",self.deliver.call_args.args[2])
+
+    def test_evening_digest_includes_overnight(self):
+        self.now=self.ts("2026-12-18T21:00:00+05:30")
+        self.monitor().tick()
+        text=self.deliver.call_args.args[2]
+        self.assertIn("Late release",text)
+        self.assertIn("Overnight release",text)
+        self.assertNotIn("Evening release",text)
+        self.assertNotIn("Tomorrow later",text)
+
+    def test_empty_calendar_and_unavailable_calendar_differ(self):
+        self.now=self.ts("2026-12-18T09:00:00+05:30")
+        self.fetch.return_value=[]
+        self.monitor().tick()
+        self.assertIn("No upcoming",self.deliver.call_args.args[2])
+        self.path.unlink()
+        self.fetch.side_effect=requests.ConnectionError("offline")
+        self.monitor().tick()
+        self.assertIn("unavailable or outdated",self.deliver.call_args.args[2])
+        self.assertNotIn("No upcoming",self.deliver.call_args.args[2])
+
+    def test_digest_group_opt_in_and_retry(self):
+        self.now=self.ts("2026-12-18T09:00:00+05:30")
+        self.deliver.side_effect=[True,False,True]
+        m=self.monitor(groups=True)
+        m.tick()
+        self.now+=5
+        m.tick()
+        self.assertEqual(self.deliver.call_count,2)
+        self.now+=55
+        m.tick()
+        self.assertEqual([c.args[1] for c in self.deliver.call_args_list],["123","-100456","-100456"])
+
+    def test_digest_no_late_catchup(self):
+        self.now=self.ts("2026-12-18T09:15:00+05:30")
+        self.monitor().tick()
+        self.deliver.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

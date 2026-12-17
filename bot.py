@@ -12,6 +12,7 @@ Python port of the TradingView strategy "EMA + Supertrend Pullback Strategy V5".
 import gc
 import json
 import shutil
+from queue import SimpleQueue, Empty
 import logging
 import os
 import signal
@@ -120,6 +121,8 @@ log.addHandler(_sh)
 
 stop_event = threading.Event()
 START_TS = time.time()
+trend_startup_pending: set[str] = set()
+startup_trend_queue = SimpleQueue()
 
 
 # ═════════════════════════════════════════════
@@ -575,6 +578,10 @@ def scan_symbol(symbol: str, state: dict) -> None:
         save_state(state)
         log.info("ALERT sent + tracking: %s", tid)
 
+    # BTC-only market trend context; no changes to trade entry/exit logic.
+    if symbol == "BTCUSDT":
+        update_btc_trends(df, state)
+
 
 # ═════════════════════════════════════════════
 # DAILY / WEEKLY REPORTS
@@ -876,6 +883,48 @@ def next_scan_ts() -> float:
     return (now // INTERVAL_SEC + 1) * INTERVAL_SEC + SCAN_DELAY_SEC
 
 
+def update_btc_trends(df: pd.DataFrame, state: dict) -> None:
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_IDS:
+        return
+    try:
+        update_snapshot(df, state, add_indicators, int(time.time() * 1000),
+                        TELEGRAM_CHAT_IDS, trend_startup_pending,
+                        lambda chat, msg: send_one(TELEGRAM_TOKEN, chat, msg),
+                        save_state)
+    except Exception as exc:
+        log.warning("BTC market trend deferred (%s): %s", type(exc).__name__, exc)
+
+
+def start_btc_snapshot() -> None:
+    """One initialization-only fetch, not a signal scan; regular scheduler stays live."""
+    trend_startup_pending.update(str(c) for c in TELEGRAM_CHAT_IDS)
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_IDS:
+        return
+    # If the next regular scan is imminent, use that result instead.
+    if next_scan_ts() - time.time() <= 30:
+        return
+
+    def fetch_startup():
+        try:
+            df = fetch_candles("BTCUSDT")
+            startup_trend_queue.put(df)
+        except Exception as exc:
+            log.warning("BTC startup snapshot deferred until next scan (%s)",
+                        type(exc).__name__)
+
+    threading.Thread(target=fetch_startup, name="btc-startup-trend",
+                     daemon=True).start()
+
+
+def poll_startup_snapshot(state: dict) -> None:
+    try:
+        df = startup_trend_queue.get_nowait()
+    except Empty:
+        return
+    if trend_startup_pending:
+        update_btc_trends(df, state)
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
@@ -896,13 +945,15 @@ def main() -> None:
         start_news_worker(stop_event, BASE_DIR / "news_state.json",
                           TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, NEWS_SHARE_GROUPS)
 
-    # no scan at startup: wait for the next 15m candle close
+    # Startup trend snapshot only; trade scans still follow the original schedule.
+    start_btc_snapshot()
     show_next_scan()
 
     try:
         while not stop_event.is_set():
             target = next_scan_ts()
             while not stop_event.is_set() and time.time() < target:
+                poll_startup_snapshot(state)
                 poll_commands(state)
                 stop_event.wait(min(2, max(0.1, target - time.time())))
             if stop_event.is_set():
@@ -927,8 +978,9 @@ def main() -> None:
             log.info("Bot stopped")
 
 
-from extras import structure_events, telegram_poll, scan_extras
+from extras import structure_events, telegram_poll, scan_extras, send as send_one
 from news_alerts import start_news_worker
+from trend_alerts import update_snapshot
 
 def poll_commands(state):
     telegram_poll(state, TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, save_state)
