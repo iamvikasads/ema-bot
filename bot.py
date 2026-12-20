@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-EMA + Supertrend V5 scanner (BTCUSDT + ETHUSDT, 15m)
-Python port of the TradingView strategy "EMA + Supertrend Pullback Strategy V5".
+EMA + Supertrend scanner (BTCUSDT + ETHUSDT, 15m)
+Independent BTC and ETH Pine strategy profiles.
 
 - Scans every closed 15m candle, 24x7
 - Sends a Telegram alert (entry / SL / TP) when a setup forms, one open trade per pair
@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from datetime import date, datetime, timedelta, time as dtime
+from dataclasses import dataclass, field
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -66,32 +67,68 @@ BINANCE_URLS = [
     "https://data-api.binance.vision",
 ]
 
-# --- EMA + Supertrend V5 (same values as your TradingView inputs) ---
+# --- Independent strategy profiles (input defaults from supplied Pine files) ---
+# Keep report categories / IDs compatible with previously saved trades.
 MODEL_LONG, MODEL_SHORT = "EMA-ST Long", "EMA-ST Short"
-EMA_LEN = 20
-ST_ATR_LEN, ST_FACTOR = 10, 3.0
-ATR_LEN, ADX_LEN = 14, 14
 
-TOUCH_BUFFER_ATR = 0.1        # EMA approach buffer
-SETUP_EXPIRY = 3              # candles a pullback setup stays valid
-MIN_BODY_PCT = 55.0
-MIN_RANGE_ATR = 0.5
-CLOSE_STRENGTH_PCT = 70.0
-ALLOW_BREAK_ENTRY = False      # EMA break entry
-USE_ADX, ADX_MIN = True, 20.0
-USE_HTF, HTF_EMA_LEN = True, 50
-USE_PREV_BREAK = False
-USE_EMA_SLOPE, SLOPE_BARS = False, 5
 
-RR = 1.2
-SL_BUF_ATR = 0.1              # SL = Supertrend -/+ ATR x this
-# Latest Pine screenshot: same 800-point cap for both symbols, percentage filter off.
-MAX_SL_POINTS = 800.0
-USE_MAX_SL_PCT, MAX_SL_PCT = False, 2.0
-MIN_TICK = {"BTCUSDT": 0.01, "ETHUSDT": 0.01}
+@dataclass(frozen=True)
+class IndicatorSettings:
+    ema_len: int = 20
+    st_atr_len: int = 10
+    st_factor: float = 3.0
+    atr_len: int = 14
+    adx_len: int = 14
+    adx_smoothing: int = 14
+    htf_ema_len: int = 50
 
-USE_TIME_FILTER = False      # OFF, screenshot settings
-BLOCK_START, BLOCK_END = 8 * 60, 12 * 60 + 30   # IST minutes, used only if filter is ON
+
+@dataclass(frozen=True)
+class EntryFilters:
+    previous_break: bool
+    min_adx: float
+    use_htf: bool
+    use_adx: bool = True
+
+
+@dataclass(frozen=True)
+class StrategySettings:
+    pullback: EntryFilters
+    ema_break: EntryFilters
+    use_ema_slope: bool
+    indicators: IndicatorSettings = field(default_factory=IndicatorSettings)
+    allow_ema_break: bool = True
+    slope_bars: int = 5
+    touch_buffer_atr: float = 0.1
+    setup_expiry: int = 3
+    min_body_pct: float = 55.0
+    min_range_atr: float = 0.5
+    close_strength_pct: float = 70.0
+    rr: float = 1.1
+    sl_buffer_atr: float = 0.1
+    max_sl_points: float = 800.0
+    use_max_sl_pct: bool = False
+    max_sl_pct: float = 2.0
+    min_tick: float = 0.01
+    use_time_filter: bool = True
+    block_start: int = 8 * 60
+    block_end: int = 12 * 60 + 30
+
+
+BTC_STRATEGY = StrategySettings(
+    pullback=EntryFilters(previous_break=False, min_adx=20.0, use_htf=True),
+    ema_break=EntryFilters(previous_break=True, min_adx=25.0, use_htf=False),
+    use_ema_slope=False,
+)
+ETH_STRATEGY = StrategySettings(
+    pullback=EntryFilters(previous_break=True, min_adx=20.0, use_htf=True),
+    ema_break=EntryFilters(previous_break=True, min_adx=25.0, use_htf=True),
+    use_ema_slope=True,
+)
+STRATEGIES = {"BTCUSDT": BTC_STRATEGY, "ETHUSDT": ETH_STRATEGY}
+
+# Shared default indicator values; individual strategy profiles may override.
+DEFAULT_INDICATORS = IndicatorSettings()
 
 # --- position size ---
 RISK_USD = 30.0               # money lost if SL is hit
@@ -235,7 +272,7 @@ def rma(s: pd.Series, n: int) -> pd.Series:
     return pd.Series(out, index=s.index)
 
 
-def previous_hour_context(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+def previous_hour_context(df: pd.DataFrame, ema_len: int = 50) -> tuple[pd.Series, pd.Series]:
     """Pine security("60", close[1]/EMA50[1], lookahead_on).
 
     Build full UTC hourly candles from the same 15m fetch. For each 15m
@@ -258,22 +295,22 @@ def previous_hour_context(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
                 and np.array_equal(group["close_time"].to_numpy(), expected + quarter_ms - 1)):
             hourly[start] = float(group["close"].iloc[-1])
     closes = pd.Series(hourly, dtype=float).sort_index()
-    ema50 = closes.ewm(span=HTF_EMA_LEN, adjust=False).mean()
+    ema50 = closes.ewm(span=ema_len, adjust=False).mean()
     previous_hour = hour - hour_ms
     return previous_hour.map(closes), previous_hour.map(ema50)
 
 
-def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+def add_indicators(df: pd.DataFrame, settings: IndicatorSettings = DEFAULT_INDICATORS) -> pd.DataFrame:
     c, h, l = df["close"], df["high"], df["low"]
-    df["ema"] = c.ewm(span=EMA_LEN, adjust=False).mean()
+    df["ema"] = c.ewm(span=settings.ema_len, adjust=False).mean()
     prev_c = c.shift(1)
     tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-    df["atr"] = rma(tr, ATR_LEN)
+    df["atr"] = rma(tr, settings.atr_len)
 
     # ta.supertrend: direction -1 = green, +1 = red.
-    st_atr = rma(tr, ST_ATR_LEN).to_numpy()
+    st_atr = rma(tr, settings.st_atr_len).to_numpy()
     hl2 = ((h + l) / 2).to_numpy()
-    upper, lower = hl2 + ST_FACTOR * st_atr, hl2 - ST_FACTOR * st_atr
+    upper, lower = hl2 + settings.st_factor * st_atr, hl2 - settings.st_factor * st_atr
     close = c.to_numpy()
     line = np.full(len(df), np.nan)
     direction = np.ones(len(df))
@@ -298,12 +335,12 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     up, down = h.diff(), -l.diff()
     plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index).where(up.notna())
     minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=df.index).where(down.notna())
-    trur = rma(tr.where(prev_c.notna()), ADX_LEN)
-    plus = (100 * rma(plus_dm, ADX_LEN) / trur).mask(trur == 0, 0)
-    minus = (100 * rma(minus_dm, ADX_LEN) / trur).mask(trur == 0, 0)
+    trur = rma(tr.where(prev_c.notna()), settings.adx_len)
+    plus = (100 * rma(plus_dm, settings.adx_len) / trur).mask(trur == 0, 0)
+    minus = (100 * rma(minus_dm, settings.adx_len) / trur).mask(trur == 0, 0)
     total = (plus + minus).replace(0, 1)
-    df["adx"] = 100 * rma((plus - minus).abs() / total, ADX_LEN)
-    df["htf_close"], df["htf_ema"] = previous_hour_context(df)
+    df["adx"] = 100 * rma((plus - minus).abs() / total, settings.adx_smoothing)
+    df["htf_close"], df["htf_ema"] = previous_hour_context(df, settings.htf_ema_len)
     return df
 
 
@@ -325,7 +362,7 @@ def iter_signals(df: pd.DataFrame, symbol: str):
     st, st_dir = df["st"].values, df["st_dir"].values
     close_ms = df["close_time"].values
     htf_close, htf_ema = df["htf_close"].values, df["htf_ema"].values
-    min_tick = MIN_TICK[symbol]
+    cfg = STRATEGIES[symbol]
     armed = {1: None, -1: None}      # bar where the pullback was seen
     pos = None                       # (direction, sl, tp)
 
@@ -339,60 +376,69 @@ def iter_signals(df: pd.DataFrame, symbol: str):
         if st_dir[i] != st_dir[i - 1]:
             armed = {1: None, -1: None}
 
-        buf = atr[i] * TOUCH_BUFFER_ATR
+        buf = atr[i] * cfg.touch_buffer_atr
         near = l[i] <= ema[i] + buf and h[i] >= ema[i] - buf
         if pos is None and near and d * (c[i - 1] - ema[i - 1]) > 0:
             armed[d] = i
 
         for k in (1, -1):
-            if armed[k] is not None and (i - armed[k] > SETUP_EXPIRY or k != d or k * (c[i] - st[i]) <= 0):
+            if armed[k] is not None and (i - armed[k] > cfg.setup_expiry or k != d or k * (c[i] - st[i]) <= 0):
                 armed[k] = None
 
         if pos:
             continue
-        if USE_TIME_FILTER:
+        if cfg.use_time_filter:
             t = datetime.fromtimestamp((int(close_ms[i]) + 1) / 1000, TZ)
             minute = t.hour * 60 + t.minute
-            blocked = ((BLOCK_START <= minute < BLOCK_END) if BLOCK_START < BLOCK_END
-                       else (minute >= BLOCK_START or minute < BLOCK_END) if BLOCK_START > BLOCK_END
+            blocked = ((cfg.block_start <= minute < cfg.block_end) if cfg.block_start < cfg.block_end
+                       else (minute >= cfg.block_start or minute < cfg.block_end) if cfg.block_start > cfg.block_end
                        else False)
             if blocked:
                 continue
-        if USE_ADX and not adx[i] >= ADX_MIN:
-            continue
-        if USE_HTF and not (d * (htf_close[i] - htf_ema[i]) > 0):
-            continue
-        if USE_PREV_BREAK and not (c[i] > h[i - 1] if d == 1 else c[i] < l[i - 1]):
-            continue
-        if USE_EMA_SLOPE and (i < SLOPE_BARS or not d * (ema[i] - ema[i - SLOPE_BARS]) > 0):
+        if cfg.use_ema_slope and (i < cfg.slope_bars or not d * (ema[i] - ema[i - cfg.slope_bars]) > 0):
             continue
 
-        setup = armed[d] is not None or (ALLOW_BREAK_ENTRY and d * (c[i - 1] - ema[i - 1]) <= 0)
+        # Pine: independent filters for each model; do NOT require both
+        # models to pass the same ADX / HTF / previous-candle conditions.
+        prev_break = c[i] > h[i - 1] if d == 1 else c[i] < l[i - 1]
+
+        def passes(filters: EntryFilters) -> bool:
+            return ((not filters.previous_break or prev_break)
+                    and (not filters.use_adx or adx[i] >= filters.min_adx)
+                    and (not filters.use_htf or d * (htf_close[i] - htf_ema[i]) > 0))
+
+        pullback = armed[d] is not None and passes(cfg.pullback)
+        ema_break = (cfg.allow_ema_break
+                     and d * (c[i - 1] - ema[i - 1]) <= 0
+                     and passes(cfg.ema_break))
+        setup = pullback or ema_break
         touched = (l[i] <= ema[i] <= h[i]) or (l[i - 1] <= ema[i - 1] <= h[i - 1])
         rng = h[i] - l[i]
         if not (setup and touched and rng > 0):
             continue
         close_pos = (c[i] - l[i]) / rng if d == 1 else (h[i] - c[i]) / rng
         strong = (d * (c[i] - o[i]) > 0
-                  and abs(c[i] - o[i]) / rng * 100 >= MIN_BODY_PCT
-                  and close_pos * 100 >= CLOSE_STRENGTH_PCT
-                  and rng >= atr[i] * MIN_RANGE_ATR)
+                  and abs(c[i] - o[i]) / rng * 100 >= cfg.min_body_pct
+                  and close_pos * 100 >= cfg.close_strength_pct
+                  and rng >= atr[i] * cfg.min_range_atr)
         if not (strong and d * (c[i] - ema[i]) > 0):
             continue
 
-        sl = st[i] - d * atr[i] * SL_BUF_ATR
+        sl = st[i] - d * atr[i] * cfg.sl_buffer_atr
         risk = d * (c[i] - sl)
-        if not min_tick < risk <= MAX_SL_POINTS:
+        if not cfg.min_tick < risk <= cfg.max_sl_points:
             continue
-        if USE_MAX_SL_PCT and not risk / c[i] * 100 <= MAX_SL_PCT:
+        if cfg.use_max_sl_pct and not risk / c[i] * 100 <= cfg.max_sl_pct:
             continue
 
-        tp = c[i] + d * risk * RR
+        tp = c[i] + d * risk * cfg.rr
         pos = (d, sl, tp)
         armed = {1: None, -1: None}
         yield i, [{"key": "ST_LONG" if d == 1 else "ST_SHORT",
                    "side": "LONG" if d == 1 else "SHORT",
                    "model": MODEL_LONG if d == 1 else MODEL_SHORT,
+                   "entry_model": "EMA Pullback + EMA Break" if pullback and ema_break else
+                                  "EMA Pullback" if pullback else "EMA Break",
                    "entry": c[i], "sl": sl, "tp": tp,
                    "open_time": int(df["open_time"].iloc[i])}]
 
@@ -523,7 +569,8 @@ def scan_symbol(symbol: str, state: dict) -> None:
         df = fetch_candles(symbol)
         if len(df) < 300:
             raise RuntimeError(f"Not enough candles ({len(df)})")
-        df = add_indicators(df)
+        indicators = STRATEGIES[symbol].indicators
+        df = add_indicators(df) if indicators == DEFAULT_INDICATORS else add_indicators(df, indicators)
         fail_count[symbol] = 0
     except Exception as e:  # noqa: BLE001
         fail_count[symbol] += 1
@@ -556,6 +603,7 @@ def scan_symbol(symbol: str, state: dict) -> None:
         rr = abs(s["tp"] - s["entry"]) / risk if risk > 0 else 0.0
         state["trades"].append({
             "id": tid, "symbol": symbol, "key": s["key"], "model": s["model"], "side": s["side"],
+            "entry_model": s["entry_model"],
             "entry": float(s["entry"]), "sl": float(s["sl"]), "tp": float(s["tp"]), "rr": round(rr, 2),
             "open_time": int(s["open_time"]), "entry_time": close_ms,
             "status": "OPEN", "close_time": None, "close_price": None, "r": None,
@@ -564,6 +612,7 @@ def scan_symbol(symbol: str, state: dict) -> None:
         emoji = "🟢" if s["side"] == "LONG" else "🔴"
         msg = (f"{emoji} SETUP FOUND: {symbol}\n"
                f"Side: {s['side']}  ({s['model']})\n"
+               f"Entry model: {s['entry_model']}\n"
                f"Timeframe: {INTERVAL}\n"
                f"Candle close: {fmt_time(close_ms)} IST")
         if SEND_LEVELS:
@@ -887,7 +936,7 @@ def update_btc_trends(df: pd.DataFrame, state: dict) -> None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_IDS:
         return
     try:
-        update_snapshot(df, state, add_indicators, int(time.time() * 1000),
+        update_snapshot(df, state, int(time.time() * 1000),
                         TELEGRAM_CHAT_IDS, trend_startup_pending,
                         lambda chat, msg: send_one(TELEGRAM_TOKEN, chat, msg),
                         save_state)
@@ -934,8 +983,9 @@ def main() -> None:
     init_reports(state)
     save_state(state)
 
-    send_telegram(f"🚀 EMA + Supertrend V5 scanner STARTED\n"
+    send_telegram(f"🚀 EMA + Supertrend scanner STARTED\n"
                   f"Pairs: {', '.join(SYMBOLS)}\n"
+                  "Strategy: Separate BTC and ETH profiles\n"
                   f"Timeframe: {INTERVAL}\n"
                   f"Open trades being tracked: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}\n"
                   f"Time: {datetime.now(TZ):%d %b %H:%M} IST")

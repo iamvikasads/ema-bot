@@ -1,54 +1,87 @@
-# EMA + Supertrend V5 Telegram Bot
+# EMA + Supertrend Telegram Bot — BTC & ETH profiles
 
 BTCUSDT and ETHUSDT, Binance spot, closed 15-minute candles. Alerts only; no real orders.
 
-## Strategy configuration (16 December 2026)
+## Strategy configuration (20 December 2026)
 
-Matches the supplied EMA-ST-V5 Pine strategy with screenshot overrides.
+The bot uses separate immutable strategy profiles in bot.py (`BTC_STRATEGY`
+and `ETH_STRATEGY`), based on the input defaults in the two supplied Pine files
+BTC_EMA_ST_Base_V1(2).pine and ETH_EMA_ST_Base_V1(2).pine. If custom chart
+input overrides exist, they are not included here.
 
-| Setting | Value |
-|---|---|
-| EMA | 20 |
-| Supertrend ATR length / factor | 10 / 3 |
-| ATR length | 14 |
-| EMA approach buffer | 0.1 ATR |
-| Pullback expiry | 3 candles |
-| Minimum body / candle range / strong close | 55% / 0.5 ATR / 70% |
-| Previous candle breakout | Off |
-| EMA slope filter (lookback 5) | Off |
-| ADX (14,14), minimum 20 | On |
-| Previous closed 1H EMA 50 filter | On |
-| EMA break entry | Off |
-| Risk reward | 1:1.2 |
-| SL beyond Supertrend | 0.1 ATR |
-| Maximum SL | 800 price points for both BTC and ETH |
-| Maximum SL percentage filter (2%) | Off |
-| IST time filter (08:00–12:30) | Off |
+| Setting | BTCUSDT | ETHUSDT |
+|---|---|---|
+| EMA | 20 | 20 |
+| Supertrend ATR length / factor | 10 / 3 | 10 / 3 |
+| ATR length | 14 | 14 |
+| EMA approach buffer | 0.1 ATR | 0.1 ATR |
+| Pullback expiry | 3 candles | 3 candles |
+| Minimum body / range / close strength | 55% / 0.5 ATR / 70% | Same |
+| EMA slope (5 candles) | Off | On |
+| Pullback previous candle breakout | Off | On |
+| Pullback ADX (14,14) minimum | 20 | 20 |
+| Pullback previous closed 1H EMA 50 | On | On |
+| Allow EMA break entries | On | On |
+| EMA break previous candle breakout | On | On |
+| EMA break ADX (14,14) minimum | 25 | 25 |
+| EMA break previous closed 1H EMA 50 | Off | On |
+| Risk reward | 1:1.1 | 1:1.1 |
+| SL beyond Supertrend | 0.1 ATR | 0.1 ATR |
+| Maximum SL | 800 price points | 800 price points |
+| Maximum SL percentage filter (2%) | Off | Off |
+| IST time filter (08:00–12:30, based on candle close) | On | On |
 
-A buy requires the bullish Supertrend, a valid pullback and exact EMA
-touch on the signal or preceding candle, a strong bullish candle closing
-above EMA, ADX >= 20, and the previous completed hourly close above its EMA 50.
-Sell rules are reversed. The hourly context is computed from complete
-groups of 15-minute candles and mapped to the preceding hour by each
-15-minute candle's opening time. No extra market fetch is needed for the
-hourly filter.
+Both models use their own previous-candle, ADX, and higher-timeframe filters.
+A pullback setup is armed when price approaches EMA from the trend side;
+it expires after three bars or invalidation. EMA break entry requires the
+previous close at or across EMA and the current close on the trend side.
+Both models require an exact EMA touch on the signal or preceding candle,
+strong candle confirmation, and the matching Supertrend direction. ETH
+also requires the directional EMA slope for both models. If both models
+qualify, one alert is sent, not two. The signal includes the entry model.
+Only one open trade per pair is tracked. The 1H filter uses the previous
+completed hour at the signal candle's **opening** time, matching the
+non-repainting Pine request; no additional market fetch is needed.
 
-New trades use a single normal SL and TP. V10 S/R widening, extra hard
-stop, soft stop and maximum EMA-distance filter are removed. Saved V10
-trades retain their original levels, including soft stops, until closed.
-The existing $30 risk-based quantity calculation (including estimated
-fees) remains unchanged. Reports use R before fees. This is simulated
-signal tracking; both SL and TP in one candle are counted as SL.
+The IST time filter blocks new EMA/ST entries with candle close from
+08:00 inclusive to 12:30 exclusive. It does not pause BOS/CHoCH, price
+alerts, news, trend updates, scans, or SL/TP monitoring. Both supplied
+Pine scripts use the same 800-point cap (no minimum SL filter beyond
+the existing 0.01 tick assumption); no ETH-specific cap was invented.
+
+New trades use a single normal SL and TP. Saved trades retain their
+original levels and report categories, including previous V10 soft
+stops until closed. The existing $30 risk-based quantity calculation
+(including estimated fees) remains unchanged. Reports use R before
+fees. This is simulated signal tracking; both SL and TP in one candle
+are counted as SL. The BTC trend dashboard uses independent CHoCH market
+structure, not EMA, Supertrend, ADX or strategy entry filters.
 
 ## Telegram features retained
 
 - Bullish and bearish BOS/CHoCH alerts (existing logic).
-- BTC and ETH price alerts, triggered once on either direction of a
-  crossing by consecutive 15-minute candle closes; wicks alone do not trigger.
-- Send /start or /menu for the keyboard. Select BTC Price Alert or ETH
-  Price Alert; the bot replies only with /cancel. Enter the desired positive
-  numeric price to save, or send /cancel to exit.
-- My Alerts and Clear My Alerts.
+- Four BTC-only manual price alerts: **BTC Break Up Alert**,
+  **BTC Break Down Alert**, **BTC Bullish Liquidity Sweep**, and
+  **BTC Bearish Liquidity Sweep**. Send /start or /menu in a configured private
+  chat to refresh the keyboard, then select a button. The bot replies only
+  with /cancel. Enter a positive numeric price to save, or /cancel to exit.
+- Break Up triggers once when the previous 15M close is at or below the
+  target and the new confirmed close is strictly above it. Break Down
+  does the reverse. Touching the level exactly, intrabar wicks, the wrong
+  crossing direction and already being beyond the level do not trigger.
+- Bullish Liquidity Sweep: a single confirmed 15M candle opens at or
+  above the target, wicks strictly below it, and closes strictly above it.
+  Bearish Liquidity Sweep: the candle opens at or below the target,
+  wicks strictly above it, and closes strictly below it. These are
+  wick-rejection alerts, not multi-candle reclaim setups or body crossings.
+- Each alert triggers once. A successful delivery removes only that
+  alert; other targets and alert types stay active.
+- My Alerts shows each active BTC target with its direction, and Clear My
+  Alerts deletes the chat's alerts. Saved legacy BTC either-direction
+  alerts are retained with their original behavior and labeled as legacy;
+  you may clear them and recreate directional alerts. Existing ETH
+  manual price alerts and old pending symbol-only selections are removed
+  automatically. ETH EMA/ST and BOS/CHoCH signals are unchanged.
 - Daily and weekly reports, 09:00 and 21:00 IST heartbeats, periodic cleanup.
 - Signal messages no longer include the test-signal disclaimer.
 
@@ -100,30 +133,40 @@ The bot sends a BTCUSDT snapshot once after startup and whenever any of
 4H — 🟡 Neutral
 ```
 
-The classification uses the existing EMA 20, Supertrend (ATR 10, factor 3)
-and ADX (14,14). Bullish = rising-side Supertrend and close above EMA with
-ADX >= 20; bearish = red Supertrend and close below EMA with ADX >= 20;
-otherwise neutral. This is market context only, not a trading signal or
-a modification of strategy filters.
+The classification now uses the existing close-based CHoCH/BOS structure
+engine with lookback 10 independently on each timeframe:
+- A confirmed bullish CHoCH sets Bullish until a bearish CHoCH.
+- A confirmed bearish CHoCH sets Bearish until a bullish CHoCH.
+- BOS events update the structure levels but do not change the trend.
+- Neutral means no CHoCH was established in the available initialization
+  history, not an ADX-based sideways-market classification.
+- Candle wicks alone cannot flip the trend. Forming candles are excluded.
 
-- All three statuses are sent together to the existing configured trading
-  chats when any one changes. ETH has no trend digest; its existing trading
-  alerts, structure and price alerts remain unchanged.
-- An initialization-only BTC candle fetch populates the startup overview
+The dashboard is context only; it is not an entry filter. The existing
+15M structure notification rules on BTC and ETH are unchanged (the same
+engine now supports stateful, incremental operation as well as replay).
+
+- All three statuses are sent together to the configured trading chats
+  when any one changes. ETH has no trend digest.
+- An initialization-only BTC candle fetch provides the startup overview
   without evaluating strategies. If the next scan is within 30 seconds or
   the startup fetch fails, the next valid regular BTC scan provides it.
 - The regular scanner remains at 15-minute candle close plus five seconds.
-  Full 1H/4H candles are aggregated from the same existing BTC 15m history
-  on exchange UTC boundaries, with no separate recurring market fetches.
-  An HTF classification is updated only on a newly confirmed HTF candle.
-- Missing, stale or insufficient data defer the digest until a complete
-  valid snapshot can be computed; they do not produce misleading neutral
-  signals. The rolling 1000-quarter history gives approximately 60–62
-  complete 4H candles, so indicator warmup differences vs long TradingView
-  histories are possible. Exact live parity has not been established.
-- Latest classifications and per-chat delivery status are persisted in
-  state.json. Normal scans do not repeat unchanged statuses. Each service
-  start intentionally sends an initial overview.
+  Complete 1H/4H candles are aggregated from the same BTC 15m history on
+  exchange UTC boundaries, without separate recurring market requests.
+  Each timeframe advances only when a new candle on that timeframe closes.
+- Structure levels, direction, last CHoCH time, bounded recent candle
+  history and per-chat delivery status are persisted in state.json.
+  Each service start sends an initial overview. Normal scans don't resend
+  unchanged classifications. The old EMA/ST dashboard cache is replaced
+  automatically; other saved settings and trades are retained.
+- Initial history is limited to the same 1000 15M bars (about 61 complete
+  4H candles). After a prolonged outage or unavailable candles that
+  prevent reconstruction, the affected timeframe is initialized from
+  available contiguous history instead of guessing missed transitions.
+  If no CHoCH is found, it is Neutral; insufficient or stale data defer
+  the snapshot. Different initialization histories or chart data may
+  give different states from TradingView.
 
 ## News summaries at heartbeat times
 
@@ -175,9 +218,10 @@ starts five seconds after the next scheduled 15-minute close.
 
 ## Upgrade an existing installation
 
-Replace bot.py, news_alerts.py, test_news.py, trend_alerts.py, test_trend.py
-and README.md with the new versions. Other files are unchanged. Commit
-the six updated files and push. Leave .env,
+Replace bot.py, extras.py, trend_alerts.py, test_bot.py, test_trend.py
+and README.md with the new versions. This update includes the separate
+BTC/ETH EMA/ST profiles, CHoCH dashboard and all four BTC-only manual price-alert types. Other source
+files are unchanged. Commit the six files and push. Leave .env,
 state.json, news_state.json, logs and the virtual environment out of Git. On the VM:
 
 ```bash
@@ -194,14 +238,18 @@ and .env to retain chat credentials, open trade tracking and price alerts.
 ## Verification and limitations
 
 Run `python -m unittest -v test_bot test_news test_trend` with dependencies installed for the
-offline regression tests. These verify screenshot settings, long and short
-entries, stop and TP distances, completed-hour alignment, ADX, no
-future-candle leakage, message format, deduplication, price-crossing
-behavior and compatibility with existing trades. News tests verify USD/High
+offline regression tests. These verify both Pine profiles, independent
+entry-model filters, long and short entries, IST session boundaries,
+stop and TP distances, completed-hour alignment, ADX, no
+future-candle leakage, message format, deduplication, directional BTC
+price crossings, no wick/equality trigger for breakouts, bullish/bearish
+wick sweeps, strict same-candle reclaim, independent one-shot alerts,
+legacy migration and compatibility with existing trades. News tests verify USD/High
 filtering, IST and DST conversions, reminder timing, cached refresh limits,
 restart deduplication, multiple events, retries, group opt-in and stale feeds.
 Additional tests verify news digest windows, the separate advance reminder,
-complete timeframe aggregation, closed-candle classification, startup
+complete timeframe aggregation, bullish/bearish CHoCH, continuation BOS,
+wick-only tests, persistent trend state, cache migration, startup
 behavior, BTC-only routing, and trend-change deduplication.
 
 Binance spot candles, a rolling 1000-bar history, indicator warmup and
