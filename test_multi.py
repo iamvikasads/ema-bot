@@ -150,6 +150,90 @@ class MultiTests(unittest.TestCase):
         self.assertEqual(send.call_args_list[1].args[2],send.call_args_list[2].args[2])
         self.assertEqual(state["price_alerts"],{"1":[],"2":[]})
 
+class TelegramRoutingTests(unittest.TestCase):
+    def test_real_entry_router_sends_only_1r_to_telegram(self):
+        state={"trades":[]}
+        df=setup_frame()
+        with patch.object(bot,"enqueue",return_value=True) as en, patch.object(bot,"send_telegram",return_value=True) as tg, patch.object(bot,"save_state"):
+            for profile in bot.PROFILES.values():
+                bot.scan_profile(profile, df, state)
+        self.assertEqual(len(state["trades"]),3)
+        self.assertEqual([c.args[0] for c in en.call_args_list],list(bot.PROFILES))
+        tg.assert_called_once()
+        self.assertIn("15M 1:1",tg.call_args.args[0])
+        self.assertNotIn("15M 1:2",tg.call_args.args[0])
+        self.assertNotRegex(tg.call_args.args[0],r"(?<!\d)5M 1:1")
+
+    def test_trade_results_and_expiry_only_1r_to_telegram(self):
+        for result in ("TP","SL","EXPIRED"):
+            for key in (*bot.PROFILES,"LEGACY"):
+                t={"id":key,"profile":key,"status":result}
+                with patch.object(bot,"enqueue",return_value=True) as en, patch.object(bot,"send_telegram") as tg:
+                    bot.trade_update(t,"result")
+                expected=[key,"TRADES"] if key in bot.PROFILES else ["TRADES"]
+                self.assertEqual([c.args[0] for c in en.call_args_list],expected)
+                self.assertEqual(tg.call_count,int(key=="15M_1R"))
+
+    def test_reports_filter_counts_open_trades_and_results(self):
+        day=bot.date(2026,12,25)
+        start,_=bot.day_range(day,day+bot.timedelta(days=1))
+        common={"symbol":"BTCUSDT","side":"LONG","model":bot.MODEL_LONG,
+                "entry_time":start+1000,"entry":100,"sl":90,"tp":110}
+        state={"trades":[
+            {**common,"id":"a","profile":"15M_1R","status":"TP","close_time":start+10000,"r":1.},
+            {**common,"id":"b","profile":"15M_2R","status":"TP","close_time":start+10000,"r":2.},
+            {**common,"id":"c","profile":"5M","status":"OPEN","close_time":None,"r":None}]}
+        for report in (bot.daily_report,bot.weekly_report):
+            dc=report(state,day)
+            tg=report(state,day,[bot.TELEGRAM_PROFILE])
+            self.assertIn("15M 1:1",tg)
+            self.assertNotIn("15M 1:2",tg)
+            self.assertNotRegex(tg,r"(?<!\d)5M 1:1")
+            self.assertIn("+1.00R",tg)
+            self.assertIn("+3.00R",dc)
+            self.assertIn("15M 1:2",dc)
+            self.assertRegex(dc,r"(?<!\d)5M 1:1")
+            self.assertIn("Trades closed: 1",tg)
+            self.assertIn("Trades closed: 2",dc)
+        self.assertIn("Open trades now: 0",bot.daily_report(state,day,[bot.TELEGRAM_PROFILE]))
+        self.assertIn("Open trades now: 1",bot.daily_report(state,day))
+        self.assertIn("Still open: 0",bot.weekly_report(state,day,[bot.TELEGRAM_PROFILE]))
+        self.assertEqual(len(state["trades"]),3)
+
+    def test_report_dispatch_uses_distinct_payloads(self):
+        state={"trades":[],"last_daily":"","last_weekly":""}
+        with patch.object(bot,"enqueue",return_value=True) as en, patch.object(bot,"send_telegram",return_value=True) as tg, patch.object(bot,"save_state"), patch.object(bot,"weekly_cleanup"):
+            bot.check_reports(state)
+        self.assertEqual(en.call_count,2)
+        self.assertEqual(tg.call_count,2)
+        for c in en.call_args_list:
+            self.assertIn("15M 1:2",c.args[1])
+            self.assertRegex(c.args[1],r"(?<!\d)5M 1:1")
+        for c in tg.call_args_list:
+            self.assertIn("15M 1:1",c.args[0])
+            self.assertNotIn("15M 1:2",c.args[0])
+            self.assertNotRegex(c.args[0],r"(?<!\d)5M 1:1")
+
+    def test_heartbeat_counts_only_telegram_profile(self):
+        now=bot.datetime.now(bot.TZ)
+        day=now.date()
+        start,_=bot.day_range(day,day+bot.timedelta(days=1))
+        state={"trades":[{"profile":p,"status":"OPEN","entry_time":start} for p in bot.PROFILES],
+               "signals_today":{day.isoformat():3},"hb_sent":{}}
+        with patch.object(bot,"HEARTBEAT_TIMES",["00:00"]), patch.object(bot,"enqueue",return_value=True) as en, patch.object(bot,"send_telegram",return_value=True) as tg, patch.object(bot,"save_state"):
+            bot.check_heartbeat(state)
+        self.assertIn("Setups today: 3",en.call_args.args[1])
+        self.assertIn("Open trades: 3",en.call_args.args[1])
+        self.assertIn("Setups today: 1",tg.call_args.args[0])
+        self.assertIn("Open trades: 1",tg.call_args.args[0])
+
+    def test_shared_alerts_remain_telegram_enabled(self):
+        for route in ("GENERAL","ALERTS","BOS","NEWS"):
+            with patch.object(bot,"enqueue",return_value=True) as en, patch.object(bot,"send_telegram") as tg:
+                bot.notify(route,"shared")
+            en.assert_called_once()
+            tg.assert_called_once_with("shared")
+
 class DiscordTests(unittest.TestCase):
     def setUp(self):
         self.env=patch.dict(os.environ,{"DISCORD_ENABLED":"true","DISCORD_WEBHOOK_15M_1R":"https://discord.com/api/webhooks/123/fake_token","DISCORD_WEBHOOK_NEWS":"https://discord.com/api/webhooks/456/fake_token"},clear=True)

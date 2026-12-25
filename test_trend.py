@@ -223,7 +223,7 @@ class TrendTests(unittest.TestCase):
     def test_startup_fetch_requests_only_btc_and_no_strategy_scan(self):
         df=candles(1000)
         pending=set()
-        with patch.object(bot,"trend_startup_pending",pending), patch.object(bot,"startup_trend_queue",bot.SimpleQueue()), patch.object(bot,"TELEGRAM_TOKEN","fake"), patch.object(bot,"TELEGRAM_CHAT_IDS",["1","-1002"]), patch.object(bot,"next_scan_ts",return_value=2000), patch.object(bot.time,"time",return_value=1900), patch.object(bot,"fetch_candles",return_value=df) as fetch, patch.object(bot,"scan_interval") as scan, patch.object(bot.threading,"Thread") as thread, patch.object(bot,"update_btc_trends") as update:
+        with patch.object(bot,"discord_enabled",return_value=False), patch.object(bot,"trend_startup_pending",pending), patch.object(bot,"startup_trend_queue",bot.SimpleQueue()), patch.object(bot,"TELEGRAM_TOKEN","fake"), patch.object(bot,"TELEGRAM_CHAT_IDS",["1","-1002"]), patch.object(bot,"next_scan_ts",return_value=2000), patch.object(bot.time,"time",return_value=1900), patch.object(bot,"fetch_candles",return_value=df) as fetch, patch.object(bot,"scan_interval") as scan, patch.object(bot.threading,"Thread") as thread, patch.object(bot,"update_btc_trends") as update:
             thread.side_effect=lambda **kw: Mock(start=kw["target"])
             bot.start_btc_snapshot()
             bot.poll_startup_snapshot({})
@@ -232,9 +232,13 @@ class TrendTests(unittest.TestCase):
         update.assert_called_once()
         self.assertEqual(pending,{"1","-1002"})
 
+    def test_startup_trend_includes_discord_when_configured(self):
+        with patch.object(bot,"TELEGRAM_TOKEN","fake"), patch.object(bot,"TELEGRAM_CHAT_IDS",["1"]), patch.object(bot,"discord_enabled",return_value=True):
+            self.assertEqual(bot.trend_destinations(),["1","discord:general"])
+
     def test_startup_imminent_scan_uses_regular_scan(self):
         pending=set()
-        with patch.object(bot,"trend_startup_pending",pending), patch.object(bot,"TELEGRAM_TOKEN","fake"), patch.object(bot,"TELEGRAM_CHAT_IDS",["1"]), patch.object(bot,"next_scan_ts",return_value=2000), patch.object(bot.time,"time",return_value=2680), patch.object(bot,"fetch_candles") as fetch, patch.object(bot.threading,"Thread") as thread:
+        with patch.object(bot,"discord_enabled",return_value=False), patch.object(bot,"trend_startup_pending",pending), patch.object(bot,"TELEGRAM_TOKEN","fake"), patch.object(bot,"TELEGRAM_CHAT_IDS",["1"]), patch.object(bot,"next_scan_ts",return_value=2000), patch.object(bot.time,"time",return_value=2680), patch.object(bot,"fetch_candles") as fetch, patch.object(bot.threading,"Thread") as thread:
             bot.start_btc_snapshot()
         fetch.assert_not_called()
         thread.assert_not_called()

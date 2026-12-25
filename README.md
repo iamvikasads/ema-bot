@@ -42,8 +42,11 @@ TradingView. Live indicator parity is not established.
 
 ## Routing
 
-Telegram receives all strategy signals/results, BTC market structure, private
-custom alerts, BTC CHoCH dashboard, heartbeats and reports. Custom alert
+Telegram receives **only 15M 1:1 strategy entry/exit alerts and statistics**, plus
+BTC market structure, private custom alerts, BTC CHoCH dashboard, heartbeats and
+reports. The 15M 2R, 5M, and legacy trade results and profile statistics are
+Discord-only; all three profiles continue running as before. Telegram startup
+and heartbeat trade counts show only 15M 1R. Discord reports retain all profiles. Custom alert
 controls (up/down/bullish sweep/bearish sweep, My Alerts, Clear My Alerts) remain
 in authorized private Telegram chats; the prompt is just /cancel. Every
 confirmed custom alert is also queued anonymously in the Discord alert channel
@@ -65,7 +68,7 @@ users set the same price/type, Discord dedupes that event by candle/level/type.
 BOS/CHoCH, custom alerts and the BTC 15M/1H/4H CHoCH trend dashboard still
 use 15M closes only. Trend is sent at startup and when any status changes.
 No new market requests are made for those features except the one-time
-startup trend fetch. Daily/weekly stats show each profile separately.
+startup trend fetch. Discord daily/weekly stats show each profile separately; Telegram reports only 15M 1R.
 Combined statistics sum simulated profiles and are not real account results.
 
 Existing news worker fetches the Forex Factory calendar once per hour,
@@ -130,7 +133,7 @@ Oracle VM:
     cp -p state.json "state.json.bak.$(date +%Y%m%d-%H%M%S)"   # if it exists
     git pull --ff-only
     ./venv/bin/pip install -r requirements.txt
-    ./venv/bin/python -m unittest -v test_bot test_news test_trend test_multi
+    DISCORD_ENABLED=false ./venv/bin/python -m unittest -v test_bot test_news test_trend test_multi
     ./venv/bin/python -m discord_alerts
     sudo cp ema-bot.service /etc/systemd/system/ema-bot.service
     sudo systemctl daemon-reload
@@ -145,9 +148,19 @@ account, Telegram or Discord tokens were used in the offline tests.
 
 ## Offline tests
 
-    python -m unittest -v test_bot test_news test_trend test_multi
+    DISCORD_ENABLED=false python -m unittest -v test_bot test_news test_trend test_multi
 
 Tests cover original BTC strategy/market structure/news/Telegram functionality,
 all three profiles, confirmed 5M hourly context, independent tracking/routing,
 state migration, stale data, Discord queue dedupe and retries, payloads and
 news routing. They do not validate trading profitability or live API delivery.
+
+### Telegram-only 15M 1R routing update
+
+Update only bot.py, test_bot.py, test_trend.py, test_multi.py and README.md.
+No state reset, .env edit or new dependencies are needed. Use
+`git pull --ff-only` on the VM, run offline tests with Discord disabled for
+that command, then restart ema-bot. Existing Discord webhooks and all
+strategy settings are unchanged. Startup trend tests explicitly mock
+Discord availability; legacy trade tests mock webhook enqueue to avoid
+creating fake queue entries while testing with real credentials.

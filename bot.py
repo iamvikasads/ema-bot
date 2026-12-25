@@ -134,6 +134,8 @@ class Profile:
     def label(self):
         return f"{self.interval.upper()} 1:{self.settings.rr:g}"
 
+TELEGRAM_PROFILE = "15M_1R"
+
 PROFILES = {
     "15M_1R": Profile("15M_1R", "15m", BTC_STRATEGY, "15M_1R"),
     "15M_2R": Profile("15M_2R", "15m", replace(BTC_STRATEGY, rr=2.0), "15M_2R"),
@@ -595,10 +597,12 @@ def check_open_trades(symbol: str, df: pd.DataFrame, state: dict, interval: str 
         save_state(state)
 
 
-def notify(route: str, msg: str, event_key=None) -> bool:
-    """Telegram plus Discord; errors on either platform do not block the other."""
+def notify(route: str, msg: str, event_key=None, *, telegram=True, telegram_text=None) -> bool:
+    """Discord retains every profile; only 15M 1R strategy alerts go to Telegram."""
     discord_ok = enqueue(route, msg, event_key)
-    telegram_ok = send_telegram(msg)
+    telegram_ok = False
+    if telegram and (route not in PROFILES or route == TELEGRAM_PROFILE):
+        telegram_ok = send_telegram(msg if telegram_text is None else telegram_text)
     return discord_ok or telegram_ok
 
 
@@ -607,7 +611,7 @@ def trade_update(t, msg):
     profile = trade_profile(t)
     if profile in PROFILES:
         enqueue(PROFILES[profile].route, msg, key)
-    notify("TRADES", msg, key)
+    notify("TRADES", msg, key, telegram=profile == TELEGRAM_PROFILE)
 
 
 def scan_profile(profile: Profile, df: pd.DataFrame, state: dict):
@@ -673,7 +677,8 @@ def scan_interval(interval: str, state: dict, expected_close_ms: int):
         fail_count[interval] += 1
         log.error("BTCUSDT %s data error (%d in a row): %s", interval, fail_count[interval], type(e).__name__)
         if fail_count[interval] == 3:
-            notify("GENERAL", f"⚠️ BTCUSDT {interval}: data fetch/validation failed 3 scans in a row.")
+            notify("GENERAL", f"⚠️ BTCUSDT {interval}: data fetch/validation failed 3 scans in a row.",
+                   telegram=interval == "15m")
         return
     last_price["BTCUSDT"] = float(df.close.iloc[-1])
     if interval == "15m":
@@ -746,9 +751,19 @@ def group_lines(setups: list, closed: list, keyfn, labels: list) -> list:
     return lines or ["-"]
 
 
-def profile_report_lines(setups, closed):
+def telegram_trades(state):
+    return [t for t in state["trades"] if trade_profile(t) == TELEGRAM_PROFILE]
+
+
+def report_state(state, profiles):
+    if profiles is None:
+        return state
+    return {**state, "trades": [t for t in state["trades"] if trade_profile(t) in profiles]}
+
+
+def profile_report_lines(setups, closed, profiles=None):
     rows = []
-    for key in [*PROFILES, "LEGACY"]:
+    for key in ([*PROFILES, "LEGACY"] if profiles is None else profiles):
         su = [t for t in setups if trade_profile(t) == key]
         cl = [t for t in closed if trade_profile(t) == key]
         if key == "LEGACY" and not (su or cl):
@@ -769,25 +784,28 @@ def open_lines(state: dict) -> list:
     return lines
 
 
-def daily_report(state: dict, day: date) -> str:
+def daily_report(state: dict, day: date, profiles=None) -> str:
+    state = report_state(state, profiles)
     start_ms, end_ms = day_range(day, day + timedelta(days=1))
     setups, closed = split_trades(state, start_ms, end_ms)
     s = summarize(closed)
-    lines = ["📊 DAILY REPORT", f"Date: {day:%d %b %Y} (IST)", "",
+    lines = ["📊 DAILY REPORT" if profiles is None else "📊 DAILY REPORT — BTC 15M 1:1", f"Date: {day:%d %b %Y} (IST)", "",
              f"Setups found: {len(setups)}",
              f"Trades closed: {s['n']}  (✅ TP {s['tp']} | ❌ SL {s['sl']})",
              f"Win rate: {fmt_wr(s['wr'])}",
              f"Net result: {fmt_r(s['net'])}", "",
              "By strategy:"]
-    lines += profile_report_lines(setups, closed)
+    lines += profile_report_lines(setups, closed, profiles)
     lines += ["", "Long vs Short:"]
     lines += group_lines(setups, closed, lambda t: t["model"], MODEL_NAMES)
     lines += [""] + open_lines(state)
-    lines += ["", "Closed = trades that hit TP/SL that day (may include setups from earlier days). Combined R sums simulated profiles, not one account."]
+    lines += ["", "Closed = trades that hit TP/SL that day (may include setups from earlier days)."
+              + (" Combined R sums simulated profiles, not one account." if profiles is None else "")]
     return "\n".join(lines)
 
 
-def weekly_report(state: dict, week_start: date) -> str:
+def weekly_report(state: dict, week_start: date, profiles=None) -> str:
+    state = report_state(state, profiles)
     week_end = week_start + timedelta(days=7)
     start_ms, end_ms = day_range(week_start, week_end)
     setups, closed = split_trades(state, start_ms, end_ms)
@@ -807,7 +825,7 @@ def weekly_report(state: dict, week_start: date) -> str:
     avg_win_txt = "-" if s["avg_win"] is None else fmt_r(s["avg_win"])
     avg_loss_txt = "-" if s["avg_loss"] is None else fmt_r(s["avg_loss"])
     avg_dur_txt = "-" if s["avg_dur"] is None else fmt_dur(s["avg_dur"])
-    lines = ["📅 WEEKLY REPORT", f"Week: {week_start:%d %b} – {last_day:%d %b %Y} (IST)", "",
+    lines = ["📅 WEEKLY REPORT" if profiles is None else "📅 WEEKLY REPORT — BTC 15M 1:1", f"Week: {week_start:%d %b} – {last_day:%d %b %Y} (IST)", "",
              f"Total setups captured: {len(setups)}",
              f"Trades closed: {s['n']}  (✅ TP {s['tp']} | ❌ SL {s['sl']})",
              f"Still open: {open_n}",
@@ -818,7 +836,7 @@ def weekly_report(state: dict, week_start: date) -> str:
              f"Avg trade duration: {avg_dur_txt}",
              f"Longest losing streak: {best}", "",
              "By strategy:"]
-    lines += profile_report_lines(setups, closed)
+    lines += profile_report_lines(setups, closed, profiles)
     lines += ["", "Long vs Short:"]
     lines += group_lines(setups, closed, lambda t: t["model"], MODEL_NAMES)
     lines += ["", "Day by day:"]
@@ -829,13 +847,15 @@ def weekly_report(state: dict, week_start: date) -> str:
         cl = [t for t in closed if ds <= t["close_time"] < de]
         sd = summarize(cl)
         lines.append(f"{d:%a %d %b}: setups {len(su)} | TP {sd['tp']} | SL {sd['sl']} | {fmt_r(sd['net'])}")
-    lines += ["", "Result in R (1R = distance from entry to SL). Combined R sums simulated profiles; win rate counts trades closed in the week."]
+    lines += ["", "Result in R (1R = distance from entry to SL). Win rate counts trades closed in the week."
+              + (" Combined R sums simulated profiles." if profiles is None else "")]
     return "\n".join(lines)
 
 
 def weekly_cleanup(state: dict, cutoff_ms: int) -> None:
     """Wipe old data after the weekly report. Open trades and report markers are kept."""
     before = len(state["trades"])
+    telegram_before = len(telegram_trades(state))
     state["trades"] = [t for t in state["trades"]
                        if t["status"] == "OPEN" or (t["close_time"] or 0) >= cutoff_ms]
     trades_removed = before - len(state["trades"])
@@ -872,10 +892,15 @@ def weekly_cleanup(state: dict, cutoff_ms: int) -> None:
     save_state(state)
     gc.collect()
     log.info("Weekly cleanup done: %d trades, %d log files (%.1f KB) removed", trades_removed, files_removed, freed / 1024)
+    tg_trades = telegram_trades(state)
     notify("GENERAL", f"🧹 Weekly cleanup done\n"
                   f"Old trades deleted: {trades_removed}\n"
                   f"Log files deleted: {files_removed + 1}\n"
-                  f"Open trades kept: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}")
+                  f"Open trades kept: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}",
+           telegram_text=f"🧹 Weekly cleanup done — BTC 15M 1:1\n"
+                         f"Old trades deleted: {telegram_before - len(tg_trades)}\n"
+                         f"Log files deleted: {files_removed + 1}\n"
+                         f"Open trades kept: {sum(1 for t in tg_trades if t['status'] == 'OPEN')}")
 
 
 def report_due(now: datetime) -> bool:
@@ -900,14 +925,16 @@ def check_reports(state: dict) -> None:
 
     yday = today - timedelta(days=1)
     if state.get("last_daily") != yday.isoformat():
-        if notify("TRADES", daily_report(state, yday), f"daily|{yday}"):
+        if notify("TRADES", daily_report(state, yday), f"daily|{yday}",
+                  telegram_text=daily_report(state, yday, [TELEGRAM_PROFILE])):
             state["last_daily"] = yday.isoformat()
             save_state(state)
             log.info("Daily report sent for %s", yday)
 
     week_start = today - timedelta(days=today.weekday() + 7)   # last full Mon-Sun week
     if state.get("last_weekly") != week_start.isoformat():
-        if notify("TRADES", weekly_report(state, week_start), f"weekly|{week_start}"):
+        if notify("TRADES", weekly_report(state, week_start), f"weekly|{week_start}",
+                  telegram_text=weekly_report(state, week_start, [TELEGRAM_PROFILE])):
             state["last_weekly"] = week_start.isoformat()
             save_state(state)
             log.info("Weekly report sent for week starting %s", week_start)
@@ -945,7 +972,16 @@ def check_heartbeat(state: dict) -> None:
                    f"Setups today: {state.get('signals_today', {}).get(today, 0)}\n"
                    f"Open trades: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}\n"
                    f"{prices}")
-            if notify("GENERAL", msg, f"heartbeat|{key}"):
+            tg_trades = telegram_trades(state)
+            start, end = day_range(now.date(), now.date() + timedelta(days=1))
+            tg_count = sum(1 for t in tg_trades if start <= t["entry_time"] < end)
+            tg_msg = (f"💚 Bot is running — BTC 15M 1:1\n"
+                      f"Time: {now:%d %b %H:%M} IST\n"
+                      f"Uptime: {uptime_str()}\n"
+                      f"Setups today: {tg_count}\n"
+                      f"Open trades: {sum(1 for t in tg_trades if t['status'] == 'OPEN')}\n"
+                      f"{prices}")
+            if notify("GENERAL", msg, f"heartbeat|{key}", telegram_text=tg_msg):
                 state["hb_sent"][key] = True
                 save_state(state)
                 log.info("Heartbeat sent (%s)", hb)
@@ -1072,7 +1108,12 @@ def main() -> None:
                   "Strategies: 15M 1:1 | 15M 1:2 | 5M 1:1\n"
                   "Confirmed candle scans: every 5m / 15m\n"
                   f"Open trades being tracked: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}\n"
-                  f"Time: {datetime.now(TZ):%d %b %H:%M} IST")
+                  f"Time: {datetime.now(TZ):%d %b %H:%M} IST",
+           telegram_text=f"🚀 EMA + Supertrend scanner STARTED\n"
+                         "Strategy: BTCUSDT 15M 1:1\n"
+                         "Telegram signals: confirmed 15m candles\n"
+                         f"Open trades being tracked: {sum(1 for t in telegram_trades(state) if t['status'] == 'OPEN')}\n"
+                         f"Time: {datetime.now(TZ):%d %b %H:%M} IST")
     log.info("Bot started")
 
     if NEWS_ALERTS_ENABLED:

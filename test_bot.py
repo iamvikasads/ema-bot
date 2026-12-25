@@ -210,7 +210,7 @@ class StrategyTests(unittest.TestCase):
         new={**existing,"id":"new"}
         new.pop("soft")
         state={"trades":[existing,new]}
-        with patch.object(bot,"send_telegram"), patch.object(bot,"save_state"):
+        with patch.object(bot,"enqueue"), patch.object(bot,"send_telegram"), patch.object(bot,"save_state"):
             bot.check_open_trades("BTCUSDT",df,state)
         self.assertEqual(existing["status"],"SL")
         self.assertEqual(new["status"],"OPEN")
