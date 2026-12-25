@@ -35,22 +35,18 @@ def setup_frame(side=1, n=301, cross=False, close_at="2026-12-16 07:15:00"):
 
 class StrategyTests(unittest.TestCase):
     def test_settings(self):
-        btc, eth = bot.BTC_STRATEGY, bot.ETH_STRATEGY
-        for cfg in (btc, eth):
+        self.assertEqual(bot.SYMBOLS, ["BTCUSDT"])
+        self.assertEqual({k:(p.interval,p.settings.rr) for k,p in bot.PROFILES.items()},
+                         {"15M_1R":("15m",1.),"15M_2R":("15m",2.),"5M":("5m",1.)})
+        for p in bot.PROFILES.values():
+            cfg=p.settings
             self.assertEqual(cfg.indicators, bot.IndicatorSettings(20,10,3.,14,14,14,50))
             self.assertEqual((cfg.touch_buffer_atr,cfg.setup_expiry,cfg.min_body_pct,cfg.min_range_atr,cfg.close_strength_pct),(.1,3,55.,.5,70.))
-            self.assertEqual((cfg.rr,cfg.sl_buffer_atr,cfg.max_sl_points,cfg.max_sl_pct),(1.1,.1,800.,2.))
-            self.assertTrue(cfg.allow_ema_break and cfg.use_time_filter)
-            self.assertFalse(cfg.use_max_sl_pct)
-            self.assertEqual((cfg.block_start,cfg.block_end,cfg.slope_bars),(480,750,5))
-            self.assertTrue(cfg.pullback.use_adx and cfg.ema_break.use_adx)
-        self.assertEqual(btc.pullback,bot.EntryFilters(False,20.,True))
-        self.assertEqual(btc.ema_break,bot.EntryFilters(True,25.,False))
-        self.assertEqual(eth.pullback,bot.EntryFilters(True,20.,True))
-        self.assertEqual(eth.ema_break,bot.EntryFilters(True,25.,True))
-        self.assertFalse(btc.use_ema_slope)
-        self.assertTrue(eth.use_ema_slope)
-        self.assertIsNot(btc,eth)
+            self.assertEqual((cfg.sl_buffer_atr,cfg.max_sl_points,cfg.max_sl_pct),(.1,800.,2.))
+            self.assertTrue(cfg.allow_ema_break)
+            self.assertFalse(cfg.use_time_filter or cfg.use_max_sl_pct or cfg.use_ema_slope)
+            self.assertEqual(cfg.pullback,bot.EntryFilters(False,20.,True))
+            self.assertEqual(cfg.ema_break,bot.EntryFilters(True,25.,False))
 
     def test_wilder_sma_seed(self):
         r = bot.rma(pd.Series([1.,2.,3.,4.,5.]),3)
@@ -86,27 +82,26 @@ class StrategyTests(unittest.TestCase):
         pd.testing.assert_frame_equal(full.loc[:994,cols],prefix[cols])
         self.assertTrue(np.isfinite(full[cols].iloc[-1]).all())
 
-    def test_long_short_both_models_for_both_pairs(self):
+    def test_long_short_both_models_all_profiles(self):
         for side in (1,-1):
-            for symbol in bot.SYMBOLS:
+            for profile in bot.PROFILES.values():
                 for cross in (False,True):
-                    with self.subTest(side=side,symbol=symbol,cross=cross):
+                    with self.subTest(side=side,profile=profile.key,cross=cross):
                         df = setup_frame(side,cross=cross)
-                        sig, = bot.evaluate(df,symbol)
+                        sig, = bot.evaluate(df,"BTCUSDT",profile.settings)
                         self.assertEqual(sig["side"],"LONG" if side==1 else "SHORT")
                         self.assertEqual(sig["entry_model"],"EMA Break" if cross else "EMA Pullback")
                         self.assertAlmostEqual(sig["sl"],100.-side*3.2)
-                        self.assertAlmostEqual(abs(sig["tp"]-sig["entry"])/abs(sig["entry"]-sig["sl"]),1.1)
+                        self.assertAlmostEqual(abs(sig["tp"]-sig["entry"])/abs(sig["entry"]-sig["sl"]),profile.settings.rr)
                         self.assertNotIn("soft",sig)
                         self.assertGreater(abs(sig["entry"]-sig["sl"])/sig["entry"]*100,2.)
 
-    def test_htf_filter_is_model_and_symbol_specific(self):
+    def test_htf_filter_is_model_specific(self):
         for side in (1,-1):
             for wrong_htf in (100.-side*10,100.,np.nan):
                 for cross in (False,True):
                     df=setup_frame(side,cross=cross)
                     df.loc[df.index[-1],"htf_close"]=wrong_htf
-                    self.assertEqual(bot.evaluate(df,"ETHUSDT"),[])
                     self.assertEqual(bool(bot.evaluate(df,"BTCUSDT")),cross)
 
     def test_combined_models_emit_only_one_signal(self):
@@ -139,15 +134,13 @@ class StrategyTests(unittest.TestCase):
                 df=setup_frame(side,cross=cross)
                 df.loc[df.index[-2],("high" if side==1 else "low")]=100.+side*6
                 self.assertEqual(bool(bot.evaluate(df,"BTCUSDT")),not cross)
-                self.assertEqual(bot.evaluate(df,"ETHUSDT"),[])
 
-    def test_slope_filter_eth_only_both_models_and_sides(self):
+    def test_slope_filter_disabled_both_models_and_sides(self):
         for side in (1,-1):
             for cross in (False,True):
                 df=setup_frame(side,cross=cross)
                 df["ema"]=100.
                 self.assertTrue(bot.evaluate(df,"BTCUSDT"))
-                self.assertEqual(bot.evaluate(df,"ETHUSDT"),[])
 
     def test_requires_exact_touch_and_accepts_previous_touch(self):
         for symbol in bot.SYMBOLS:
@@ -158,12 +151,12 @@ class StrategyTests(unittest.TestCase):
             df.loc[df.index[-2],"high"]=99.9
             self.assertEqual(bot.evaluate(df,symbol),[])
 
-    def test_ist_filter_uses_close_time_boundaries(self):
-        for time,allow in (("02:15",True),("02:30",False),("06:45",False),("07:00",True)):
-            for symbol in bot.SYMBOLS:
+    def test_ist_filter_disabled_at_all_previous_boundaries(self):
+        for time in ("02:15","02:30","06:45","07:00"):
+            for profile in bot.PROFILES.values():
                 for cross in (False,True):
                     df=setup_frame(cross=cross,close_at=f"2026-12-16 {time}:00")
-                    self.assertEqual(bool(bot.evaluate(df,symbol)),allow)
+                    self.assertTrue(bot.evaluate(df,"BTCUSDT",profile.settings))
 
     def test_maximum_sl_points(self):
         for symbol in bot.SYMBOLS:
@@ -193,18 +186,20 @@ class StrategyTests(unittest.TestCase):
     def test_scan_message_and_dedup(self):
         df=setup_frame()
         state={"trades":[],"signals_today":{}}
-        with patch.object(bot,"fetch_candles",return_value=df), patch.object(bot,"add_indicators",side_effect=lambda x:x), patch.object(bot,"extra_scan"), patch.object(bot,"save_state"), patch.object(bot,"send_telegram",return_value=True) as send:
-            bot.scan_symbol("BTCUSDT",state)
-            bot.scan_symbol("BTCUSDT",state)
-        self.assertEqual(len(state["trades"]),1)
-        self.assertNotIn("soft",state["trades"][0])
-        self.assertEqual(send.call_count,1)
-        msg=send.call_args.args[0]
-        self.assertIn("Entry model: EMA Pullback",msg)
-        self.assertIn("Entry:",msg)
-        self.assertIn("SL:",msg)
-        self.assertIn("TP:",msg)
-        self.assertNotIn("Test signal:",msg)
+        with patch.object(bot,"save_state"), patch.object(bot,"notify") as send:
+            for profile in bot.PROFILES.values():
+                bot.scan_profile(profile, df, state)
+                bot.scan_profile(profile, df, state)
+        self.assertEqual(len(state["trades"]),3)
+        self.assertEqual(len(set(t["id"] for t in state["trades"])),3)
+        self.assertEqual(send.call_count,3)
+        self.assertEqual({call.args[0] for call in send.call_args_list},set(bot.PROFILES))
+        for call in send.call_args_list:
+            msg=call.args[1]
+            for label in ("Entry model: EMA Pullback","Entry:","SL:","TP:","Risk reward:","Trade ID:"):
+                self.assertIn(label,msg)
+            self.assertNotIn("Test signal:",msg)
+        self.assertTrue(all("soft" not in t for t in state["trades"]))
 
     def test_existing_v10_trade_soft_stop_retained(self):
         df=bars(2)
@@ -375,12 +370,10 @@ class TelegramTests(unittest.TestCase):
         self.assertIn("Crossed above 95",self.scan(state,94,95)[0])
         self.assertEqual(state["price_alerts"]["123"],[])
 
-    def test_eth_price_alerts_disabled_but_structure_retained(self):
+    def test_eth_price_and_structure_alerts_disabled(self):
         state=self.make_state("up",symbol="ETHUSDT")
         messages=self.scan(state,94,96,symbol="ETHUSDT",structure=[(1,"Bullish BOS",95.)])
-        self.assertEqual(len(messages),1)
-        self.assertIn("ETHUSDT | 15M | Bullish BOS",messages[0])
-        self.assertNotIn("BREAK UP ALERT",messages[0])
+        self.assertEqual(messages,[])
 
     def test_failed_send_retains_alert_and_stale_scan_skipped(self):
         state=self.make_state("up")

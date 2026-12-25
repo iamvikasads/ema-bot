@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
-EMA + Supertrend scanner (BTCUSDT + ETHUSDT, 15m)
-Independent BTC and ETH Pine strategy profiles.
+BTC-only EMA + Supertrend scanner; 15m 1R / 15m 2R / 5m 1R.
 
-- Scans every closed 15m candle, 24x7
-- Sends a Telegram alert (entry / SL / TP) when a setup forms, one open trade per pair
+- Scans confirmed 5m and 15m candles at their respective closes, 24x7
+- Sends a Telegram alert (entry / SL / TP) when a setup forms, one open trade per profile
 - Tracks TP / SL, sends heartbeats and daily / weekly reports
 - Alerts only: it does not place orders
 """
@@ -20,7 +19,7 @@ import sys
 import threading
 import time
 from datetime import date, datetime, timedelta, time as dtime
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -44,11 +43,13 @@ NEWS_ALERTS_ENABLED = os.getenv("NEWS_ALERTS_ENABLED", "true").strip().lower() i
 # Enable sending calendar data to groups only if you have distribution permission.
 NEWS_SHARE_GROUPS = os.getenv("NEWS_SHARE_GROUPS", "false").strip().lower() in {"1", "true", "yes", "on"}
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT"]
+SYMBOLS = ["BTCUSDT"]
 INTERVAL = "15m"
 INTERVAL_SEC = 15 * 60
+SCAN_INTERVAL_SEC = 5 * 60
+FRAME_SECONDS = {"5m": 300, "15m": 900}
 SCAN_DELAY_SEC = 5            # wait a few seconds after candle close before scanning
-CANDLES = 1000                # 15m history, also used to reconstruct completed 1h candles
+CANDLES = 1000                # each timeframe; complete hourly candles reconstructed
 
 TZ = ZoneInfo("Asia/Kolkata")
 HEARTBEAT_TIMES = ["09:00", "21:00"]   # 2 heartbeats a day (TZ above)
@@ -104,13 +105,13 @@ class StrategySettings:
     min_body_pct: float = 55.0
     min_range_atr: float = 0.5
     close_strength_pct: float = 70.0
-    rr: float = 1.1
+    rr: float = 1.0
     sl_buffer_atr: float = 0.1
     max_sl_points: float = 800.0
     use_max_sl_pct: bool = False
     max_sl_pct: float = 2.0
     min_tick: float = 0.01
-    use_time_filter: bool = True
+    use_time_filter: bool = False
     block_start: int = 8 * 60
     block_end: int = 12 * 60 + 30
 
@@ -120,12 +121,43 @@ BTC_STRATEGY = StrategySettings(
     ema_break=EntryFilters(previous_break=True, min_adx=25.0, use_htf=False),
     use_ema_slope=False,
 )
-ETH_STRATEGY = StrategySettings(
-    pullback=EntryFilters(previous_break=True, min_adx=20.0, use_htf=True),
-    ema_break=EntryFilters(previous_break=True, min_adx=25.0, use_htf=True),
-    use_ema_slope=True,
-)
-STRATEGIES = {"BTCUSDT": BTC_STRATEGY, "ETHUSDT": ETH_STRATEGY}
+STRATEGIES = {"BTCUSDT": BTC_STRATEGY}
+
+@dataclass(frozen=True)
+class Profile:
+    key: str
+    interval: str
+    settings: StrategySettings
+    route: str
+
+    @property
+    def label(self):
+        return f"{self.interval.upper()} 1:{self.settings.rr:g}"
+
+PROFILES = {
+    "15M_1R": Profile("15M_1R", "15m", BTC_STRATEGY, "15M_1R"),
+    "15M_2R": Profile("15M_2R", "15m", replace(BTC_STRATEGY, rr=2.0), "15M_2R"),
+    "5M": Profile("5M", "5m", BTC_STRATEGY, "5M"),
+}
+
+# Open and closed trades from the old bot remain identifiable without changing
+# their saved targets. Non-1R legacy trades cannot block a new profile.
+def trade_profile(t):
+    if t.get("profile") in PROFILES or t.get("profile") == "LEGACY":
+        return t["profile"]
+    return "15M_1R" if abs(float(t.get("rr", 0)) - 1.0) < 1e-6 else "LEGACY"
+
+def profile_label(t):
+    key = trade_profile(t)
+    return PROFILES[key].label if key in PROFILES else "15M legacy"
+
+def upgrade_state(st):
+    st["trades"] = [t for t in st.get("trades", []) if t.get("symbol") == "BTCUSDT"
+                    and t.get("model") in (MODEL_LONG, MODEL_SHORT)]
+    for t in st["trades"]:
+        t["profile"] = trade_profile(t)
+        t["interval"] = PROFILES[t["profile"]].interval if t["profile"] in PROFILES else "15m"
+    return st
 
 # Shared default indicator values; individual strategy profiles may override.
 DEFAULT_INDICATORS = IndicatorSettings()
@@ -134,9 +166,9 @@ DEFAULT_INDICATORS = IndicatorSettings()
 RISK_USD = 30.0               # money lost if SL is hit
 INCLUDE_FEES = True           # True = SL loss + fees stays within RISK_USD
 FEE_PCT = 0.05                # exchange fee per side, % (check your exchange)
-# Coins in 1 lot on YOUR exchange, e.g. {"BTCUSDT": 0.001, "ETHUSDT": 0.01}.
+# Coins in 1 lot on YOUR exchange, e.g. {"BTCUSDT": 0.001}.
 # Check the contract details first. None = show only the quantity in coins.
-LOT_SIZE = {"BTCUSDT": None, "ETHUSDT": None}
+LOT_SIZE = {"BTCUSDT": None}
 QTY_DECIMALS = 3              # quantity is rounded DOWN
 
 # ═════════════════════════════════════════════
@@ -187,7 +219,7 @@ def send_telegram(text: str) -> bool:
                     if r.status_code in (400, 401, 403):
                         break  # permanent error (user never pressed Start / wrong id), no retry
                 except Exception as e:  # noqa: BLE001
-                    log.warning("Telegram error (chat %s): %s", chat_id, e)
+                    log.warning("Telegram error (chat %s): %s", chat_id, type(e).__name__)
                 time.sleep(2 * (attempt + 1))
             ok = ok and sent
         any_ok = any_ok or ok
@@ -206,9 +238,7 @@ def load_state() -> dict:
                 "trades": [], "last_daily": "", "last_weekly": ""}
     for k, v in defaults.items():
         st.setdefault(k, v)
-    # drop trades that belong to the old, removed strategies
-    st["trades"] = [t for t in st["trades"] if t.get("model") in (MODEL_LONG, MODEL_SHORT)]
-    return st
+    return upgrade_state(st)
 
 
 def save_state(state: dict) -> None:
@@ -220,13 +250,13 @@ def save_state(state: dict) -> None:
 # ═════════════════════════════════════════════
 # DATA
 # ═════════════════════════════════════════════
-def fetch_candles(symbol: str) -> pd.DataFrame:
+def fetch_candles(symbol: str, interval: str = INTERVAL) -> pd.DataFrame:
     last_err = None
     for base in BINANCE_URLS:
         try:
             r = requests.get(
                 f"{base}/api/v3/klines",
-                params={"symbol": symbol, "interval": INTERVAL, "limit": CANDLES},
+                params={"symbol": symbol, "interval": interval, "limit": CANDLES},
                 timeout=15,
             )
             if r.status_code != 200:
@@ -272,16 +302,16 @@ def rma(s: pd.Series, n: int) -> pd.Series:
     return pd.Series(out, index=s.index)
 
 
-def previous_hour_context(df: pd.DataFrame, ema_len: int = 50) -> tuple[pd.Series, pd.Series]:
+def previous_hour_context(df: pd.DataFrame, ema_len: int = 50, interval: str = INTERVAL) -> tuple[pd.Series, pd.Series]:
     """Pine security("60", close[1]/EMA50[1], lookahead_on).
 
-    Build full UTC hourly candles from the same 15m fetch. For each 15m
+    Build full UTC hourly candles from the same 5m or 15m fetch. For each
     bar, use ONLY the hour preceding its OPEN time (not its close time).
     Thus the 10:45 bar closing at 11:00 still uses the 09:00-10:00 hour.
     Missing / incomplete hours are not used as valid higher-timeframe data.
     """
     hour_ms = 3_600_000
-    quarter_ms = INTERVAL_SEC * 1000
+    quarter_ms = FRAME_SECONDS[interval] * 1000
     opening = df["open_time"].astype("int64")
     hour = opening // hour_ms * hour_ms
     data = pd.DataFrame({"hour": hour, "open_time": opening,
@@ -290,7 +320,7 @@ def previous_hour_context(df: pd.DataFrame, ema_len: int = 50) -> tuple[pd.Serie
     for start, group in data.groupby("hour", sort=True):
         group = group.sort_values("open_time")
         expected = np.arange(start, start + hour_ms, quarter_ms)
-        if (len(group) == 4
+        if (len(group) == hour_ms // quarter_ms
                 and np.array_equal(group["open_time"].to_numpy(), expected)
                 and np.array_equal(group["close_time"].to_numpy(), expected + quarter_ms - 1)):
             hourly[start] = float(group["close"].iloc[-1])
@@ -300,7 +330,7 @@ def previous_hour_context(df: pd.DataFrame, ema_len: int = 50) -> tuple[pd.Serie
     return previous_hour.map(closes), previous_hour.map(ema50)
 
 
-def add_indicators(df: pd.DataFrame, settings: IndicatorSettings = DEFAULT_INDICATORS) -> pd.DataFrame:
+def add_indicators(df: pd.DataFrame, settings: IndicatorSettings = DEFAULT_INDICATORS, interval: str = INTERVAL) -> pd.DataFrame:
     c, h, l = df["close"], df["high"], df["low"]
     df["ema"] = c.ewm(span=settings.ema_len, adjust=False).mean()
     prev_c = c.shift(1)
@@ -340,7 +370,7 @@ def add_indicators(df: pd.DataFrame, settings: IndicatorSettings = DEFAULT_INDIC
     minus = (100 * rma(minus_dm, settings.adx_len) / trur).mask(trur == 0, 0)
     total = (plus + minus).replace(0, 1)
     df["adx"] = 100 * rma((plus - minus).abs() / total, settings.adx_smoothing)
-    df["htf_close"], df["htf_ema"] = previous_hour_context(df, settings.htf_ema_len)
+    df["htf_close"], df["htf_ema"] = previous_hour_context(df, settings.htf_ema_len, interval)
     return df
 
 
@@ -354,7 +384,7 @@ def trade_closed(pos, o: float, h: float, l: float) -> bool:
     return (l <= sl or h >= tp) if d == 1 else (h >= sl or l <= tp)
 
 
-def iter_signals(df: pd.DataFrame, symbol: str):
+def iter_signals(df: pd.DataFrame, symbol: str, cfg: StrategySettings | None = None):
     """Replay the candles like the Pine strategy (including its one open position).
     Yields (bar_index, [signal]) for every bar where Pine would enter."""
     o, h, l, c = (df[k].values for k in ("open", "high", "low", "close"))
@@ -362,7 +392,7 @@ def iter_signals(df: pd.DataFrame, symbol: str):
     st, st_dir = df["st"].values, df["st_dir"].values
     close_ms = df["close_time"].values
     htf_close, htf_ema = df["htf_close"].values, df["htf_ema"].values
-    cfg = STRATEGIES[symbol]
+    cfg = cfg or STRATEGIES[symbol]
     armed = {1: None, -1: None}      # bar where the pullback was seen
     pos = None                       # (direction, sl, tp)
 
@@ -443,10 +473,10 @@ def iter_signals(df: pd.DataFrame, symbol: str):
                    "open_time": int(df["open_time"].iloc[i])}]
 
 
-def evaluate(df: pd.DataFrame, symbol: str) -> list[dict]:
+def evaluate(df: pd.DataFrame, symbol: str, cfg: StrategySettings | None = None) -> list[dict]:
     """Signals on the LAST closed bar only (used by the live scanner)."""
     last = len(df) - 1
-    for i, sigs in iter_signals(df, symbol):
+    for i, sigs in iter_signals(df, symbol, cfg):
         if i == last:
             return sigs
     return []
@@ -479,7 +509,7 @@ def size_lines(symbol: str, entry: float, sl: float) -> str:
 # ═════════════════════════════════════════════
 # SCAN
 # ═════════════════════════════════════════════
-fail_count = {s: 0 for s in SYMBOLS}
+fail_count = {f: 0 for f in FRAME_SECONDS}
 last_price = {}
 
 
@@ -511,20 +541,20 @@ def fmt_wr(x) -> str:
 
 
 # ---------- open-trade monitor (checked on closed 15m candles only) ----------
-def check_open_trades(symbol: str, df: pd.DataFrame, state: dict) -> None:
+def check_open_trades(symbol: str, df: pd.DataFrame, state: dict, interval: str = INTERVAL) -> None:
     first_open = int(df["open_time"].iloc[0])
     last_close = int(df["close_time"].iloc[-1]) + 1
     changed = False
 
     for t in state["trades"]:
-        if t["symbol"] != symbol or t["status"] != "OPEN":
+        if t["symbol"] != symbol or t["status"] != "OPEN" or t.get("interval", "15m") != interval:
             continue
 
         # candles after the entry candle are no longer in our history window
-        if first_open > t["open_time"] + INTERVAL_SEC * 1000:
+        if first_open > t["open_time"] + FRAME_SECONDS[interval] * 1000:
             t.update(status="EXPIRED", close_time=last_close, r=0.0)
-            send_telegram(f"⚠️ {symbol} {t['side']} ({t['model']}) opened {fmt_time(t['entry_time'])} IST "
-                          f"could not be tracked (bot was offline too long). Result unknown.")
+            trade_update(t, f"⚠️ {symbol} {profile_label(t)} {t['side']} opened {fmt_time(t['entry_time'])} IST "
+                         "could not be tracked (bot was offline too long). Result unknown.")
             changed = True
             continue
 
@@ -548,6 +578,7 @@ def check_open_trades(symbol: str, df: pd.DataFrame, state: dict) -> None:
 
             icon = "✅ TP HIT" if result == "TP" else "❌ SL HIT"
             msg = (f"{icon}: {symbol} {t['side']} ({t['model']})\n"
+                   f"Strategy: {profile_label(t)} | Trade ID: {t['id']}\n"
                    f"Entry: {fmt_price(t['entry'])}\n"
                    f"{'TP' if result == 'TP' else 'SL'}: {fmt_price(exit_price)}\n"
                    f"Result: {fmt_r(t['r'])} ({pct:+.2f}%)\n"
@@ -555,7 +586,7 @@ def check_open_trades(symbol: str, df: pd.DataFrame, state: dict) -> None:
                    f"Duration: {fmt_dur(close_ms - t['entry_time'])}")
             if both:
                 msg += "\nNote: SL and TP both touched in the same candle, counted as SL."
-            send_telegram(msg)
+            trade_update(t, msg)
             log.info("TRADE CLOSED %s -> %s (%s)", t["id"], result, fmt_r(t["r"]))
             changed = True
             break
@@ -564,73 +595,105 @@ def check_open_trades(symbol: str, df: pd.DataFrame, state: dict) -> None:
         save_state(state)
 
 
-def scan_symbol(symbol: str, state: dict) -> None:
-    try:
-        df = fetch_candles(symbol)
-        if len(df) < 300:
-            raise RuntimeError(f"Not enough candles ({len(df)})")
-        indicators = STRATEGIES[symbol].indicators
-        df = add_indicators(df) if indicators == DEFAULT_INDICATORS else add_indicators(df, indicators)
-        fail_count[symbol] = 0
-    except Exception as e:  # noqa: BLE001
-        fail_count[symbol] += 1
-        log.error("%s data error (%d in a row): %s", symbol, fail_count[symbol], e)
-        if fail_count[symbol] == 3:
-            send_telegram(f"⚠️ {symbol}: data fetch failing 3 scans in a row.\n{str(e)[:200]}")
-        return
+def notify(route: str, msg: str, event_key=None) -> bool:
+    """Telegram plus Discord; errors on either platform do not block the other."""
+    discord_ok = enqueue(route, msg, event_key)
+    telegram_ok = send_telegram(msg)
+    return discord_ok or telegram_ok
 
-    last_price[symbol] = float(df["close"].iloc[-1])
-    extra_scan(symbol, df, state)
 
-    # 1) update trades that are already open (TP / SL check on closed candles)
-    check_open_trades(symbol, df, state)
+def trade_update(t, msg):
+    key = f"result|{t['id']}|{t['status']}"
+    profile = trade_profile(t)
+    if profile in PROFILES:
+        enqueue(PROFILES[profile].route, msg, key)
+    notify("TRADES", msg, key)
 
-    # 2) look for new setups on the last closed candle
-    signals = evaluate(df, symbol)
+
+def scan_profile(profile: Profile, df: pd.DataFrame, state: dict):
+    symbol = "BTCUSDT"
+    signals = evaluate(df, symbol, profile.settings)
     close_ms = int(df["close_time"].iloc[-1]) + 1
-    log.info("%s scanned | candle close %s | close %.2f | signals: %s",
-             symbol, fmt_time(close_ms, "%H:%M"), last_price[symbol],
+    log.info("%s %s scanned | candle close %s | close %.2f | signals: %s",
+             symbol, profile.label, fmt_time(close_ms, "%H:%M"), df.close.iloc[-1],
              [s["key"] for s in signals] or "none")
-
-    known = {t["id"] for t in state["trades"]}
     for s in signals:
-        tid = f"{symbol}|{s['key']}|{s['open_time']}"
-        if tid in known:
-            continue  # already alerted for this candle
-        if any(t["symbol"] == symbol and t["status"] == "OPEN" for t in state["trades"]):
-            continue  # one open trade per pair, like the Pine strategy
-        risk = abs(s["entry"] - s["sl"])
-        rr = abs(s["tp"] - s["entry"]) / risk if risk > 0 else 0.0
-        state["trades"].append({
-            "id": tid, "symbol": symbol, "key": s["key"], "model": s["model"], "side": s["side"],
-            "entry_model": s["entry_model"],
-            "entry": float(s["entry"]), "sl": float(s["sl"]), "tp": float(s["tp"]), "rr": round(rr, 2),
+        tid = f"{symbol}|{profile.key}|{s['key']}|{s['open_time']}"
+        if any(t["id"] == tid or (
+                trade_profile(t) == profile.key and
+                (t["status"] == "OPEN" or t["open_time"] == s["open_time"]))
+                for t in state["trades"]):
+            continue
+        t = {
+            "id": tid, "symbol": symbol, "profile": profile.key, "interval": profile.interval,
+            "key": s["key"], "model": s["model"], "side": s["side"],
+            "entry_model": s["entry_model"], "entry": float(s["entry"]),
+            "sl": float(s["sl"]), "tp": float(s["tp"]), "rr": profile.settings.rr,
             "open_time": int(s["open_time"]), "entry_time": close_ms,
             "status": "OPEN", "close_time": None, "close_price": None, "r": None,
-        })
-
-        emoji = "🟢" if s["side"] == "LONG" else "🔴"
-        msg = (f"{emoji} SETUP FOUND: {symbol}\n"
-               f"Side: {s['side']}  ({s['model']})\n"
-               f"Entry model: {s['entry_model']}\n"
-               f"Timeframe: {INTERVAL}\n"
-               f"Candle close: {fmt_time(close_ms)} IST")
-        if SEND_LEVELS:
-            msg += (f"\nEntry: {fmt_price(s['entry'])}\n"
-                    f"SL: {fmt_price(s['sl'])}\n"
-                    f"TP: {fmt_price(s['tp'])}")
-        msg += "\n" + size_lines(symbol, s["entry"], s["sl"])
-        send_telegram(msg)
-        today = datetime.now(TZ).strftime("%Y-%m-%d")
+        }
+        state["trades"].append(t)
+        today = datetime.fromtimestamp(close_ms / 1000, TZ).strftime("%Y-%m-%d")
         sd = state.setdefault("signals_today", {})
         sd[today] = sd.get(today, 0) + 1
         save_state(state)
-        log.info("ALERT sent + tracking: %s", tid)
+        emoji = "🟢" if s["side"] == "LONG" else "🔴"
+        msg = (f"{emoji} SETUP FOUND: {symbol}\n"
+               f"Strategy: {profile.label}\n"
+               f"Side: {s['side']}  ({s['model']})\n"
+               f"Entry model: {s['entry_model']}\n"
+               f"Timeframe: {profile.interval}\n"
+               f"Risk reward: 1:{profile.settings.rr:g}\n"
+               f"Candle close: {fmt_time(close_ms)} IST\n"
+               f"Trade ID: {tid}")
+        if SEND_LEVELS:
+            msg += (f"\nEntry: {fmt_price(s['entry'])}\n"
+                    f"SL: {fmt_price(s['sl'])}\nTP: {fmt_price(s['tp'])}")
+        msg += "\n" + size_lines(symbol, s["entry"], s["sl"])
+        notify(profile.route, msg, "setup|" + tid)
 
-    # BTC-only market trend context; no changes to trade entry/exit logic.
-    if symbol == "BTCUSDT":
+
+def scan_interval(interval: str, state: dict, expected_close_ms: int):
+    """One fetch per due timeframe, shared indicators for its profiles."""
+    try:
+        df = fetch_candles("BTCUSDT", interval)
+        width = FRAME_SECONDS[interval] * 1000
+        # If a scheduled scan runs late, do not accidentally use future bars.
+        df = df[df["close_time"] < expected_close_ms].reset_index(drop=True)
+        if len(df) < 300 or int(df.close_time.iloc[-1]) + 1 != expected_close_ms:
+            raise ValueError("Latest expected closed candle unavailable")
+        opens = df.open_time.to_numpy(dtype=np.int64)
+        if (not np.all(opens % width == 0) or not np.all(np.diff(opens) == width)
+                or not np.array_equal(df.close_time.to_numpy(), opens + width - 1)
+                or not np.isfinite(df[["open","high","low","close"]].to_numpy()).all()):
+            raise ValueError("Incomplete or malformed candle history")
+        df = add_indicators(df, interval=interval)
+        fail_count[interval] = 0
+    except Exception as e:
+        fail_count[interval] += 1
+        log.error("BTCUSDT %s data error (%d in a row): %s", interval, fail_count[interval], type(e).__name__)
+        if fail_count[interval] == 3:
+            notify("GENERAL", f"⚠️ BTCUSDT {interval}: data fetch/validation failed 3 scans in a row.")
+        return
+    last_price["BTCUSDT"] = float(df.close.iloc[-1])
+    if interval == "15m":
+        extra_scan("BTCUSDT", df, state)
         update_btc_trends(df, state)
+    check_open_trades("BTCUSDT", df, state, interval)
+    for profile in PROFILES.values():
+        if profile.interval == interval:
+            scan_profile(profile, df, state)
 
+
+def due_intervals(close_seconds: int):
+    return [frame for frame in ("15m", "5m") if close_seconds % FRAME_SECONDS[frame] == 0]
+
+
+def run_scan(close_seconds: int, state: dict):
+    for interval in due_intervals(close_seconds):
+        if stop_event.is_set():
+            break
+        scan_interval(interval, state, close_seconds * 1000)
 
 # ═════════════════════════════════════════════
 # DAILY / WEEKLY REPORTS
@@ -683,11 +746,25 @@ def group_lines(setups: list, closed: list, keyfn, labels: list) -> list:
     return lines or ["-"]
 
 
+def profile_report_lines(setups, closed):
+    rows = []
+    for key in [*PROFILES, "LEGACY"]:
+        su = [t for t in setups if trade_profile(t) == key]
+        cl = [t for t in closed if trade_profile(t) == key]
+        if key == "LEGACY" and not (su or cl):
+            continue
+        stats = summarize(cl)
+        label = PROFILES[key].label if key in PROFILES else "15M legacy"
+        rows.append(f"{label}: setups {len(su)} | TP {stats['tp']} | SL {stats['sl']} | "
+                    f"WR {fmt_wr(stats['wr'])} | {fmt_r(stats['net'])}")
+    return rows
+
+
 def open_lines(state: dict) -> list:
     op = [t for t in state["trades"] if t["status"] == "OPEN"]
     lines = [f"Open trades now: {len(op)}"]
     for t in op[:10]:
-        lines.append(f"• {t['symbol']} {t['side']} ({t['model']}) entry {fmt_price(t['entry'])} | "
+        lines.append(f"• {t['symbol']} {profile_label(t)} {t['side']} ({t['model']}) entry {fmt_price(t['entry'])} | "
                      f"SL {fmt_price(t['sl'])} | TP {fmt_price(t['tp'])}")
     return lines
 
@@ -701,12 +778,12 @@ def daily_report(state: dict, day: date) -> str:
              f"Trades closed: {s['n']}  (✅ TP {s['tp']} | ❌ SL {s['sl']})",
              f"Win rate: {fmt_wr(s['wr'])}",
              f"Net result: {fmt_r(s['net'])}", "",
-             "By pair:"]
-    lines += group_lines(setups, closed, lambda t: t["symbol"], SYMBOLS)
+             "By strategy:"]
+    lines += profile_report_lines(setups, closed)
     lines += ["", "Long vs Short:"]
     lines += group_lines(setups, closed, lambda t: t["model"], MODEL_NAMES)
     lines += [""] + open_lines(state)
-    lines += ["", "Closed = trades that hit TP/SL that day (may include setups from earlier days)."]
+    lines += ["", "Closed = trades that hit TP/SL that day (may include setups from earlier days). Combined R sums simulated profiles, not one account."]
     return "\n".join(lines)
 
 
@@ -740,8 +817,8 @@ def weekly_report(state: dict, week_start: date) -> str:
              f"Avg win: {avg_win_txt} | Avg loss: {avg_loss_txt}",
              f"Avg trade duration: {avg_dur_txt}",
              f"Longest losing streak: {best}", "",
-             "By pair:"]
-    lines += group_lines(setups, closed, lambda t: t["symbol"], SYMBOLS)
+             "By strategy:"]
+    lines += profile_report_lines(setups, closed)
     lines += ["", "Long vs Short:"]
     lines += group_lines(setups, closed, lambda t: t["model"], MODEL_NAMES)
     lines += ["", "Day by day:"]
@@ -752,7 +829,7 @@ def weekly_report(state: dict, week_start: date) -> str:
         cl = [t for t in closed if ds <= t["close_time"] < de]
         sd = summarize(cl)
         lines.append(f"{d:%a %d %b}: setups {len(su)} | TP {sd['tp']} | SL {sd['sl']} | {fmt_r(sd['net'])}")
-    lines += ["", "Result in R (1R = distance from entry to SL). Win rate counts trades closed in the week."]
+    lines += ["", "Result in R (1R = distance from entry to SL). Combined R sums simulated profiles; win rate counts trades closed in the week."]
     return "\n".join(lines)
 
 
@@ -795,7 +872,7 @@ def weekly_cleanup(state: dict, cutoff_ms: int) -> None:
     save_state(state)
     gc.collect()
     log.info("Weekly cleanup done: %d trades, %d log files (%.1f KB) removed", trades_removed, files_removed, freed / 1024)
-    send_telegram(f"🧹 Weekly cleanup done\n"
+    notify("GENERAL", f"🧹 Weekly cleanup done\n"
                   f"Old trades deleted: {trades_removed}\n"
                   f"Log files deleted: {files_removed + 1}\n"
                   f"Open trades kept: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}")
@@ -823,14 +900,14 @@ def check_reports(state: dict) -> None:
 
     yday = today - timedelta(days=1)
     if state.get("last_daily") != yday.isoformat():
-        if send_telegram(daily_report(state, yday)):
+        if notify("TRADES", daily_report(state, yday), f"daily|{yday}"):
             state["last_daily"] = yday.isoformat()
             save_state(state)
             log.info("Daily report sent for %s", yday)
 
     week_start = today - timedelta(days=today.weekday() + 7)   # last full Mon-Sun week
     if state.get("last_weekly") != week_start.isoformat():
-        if send_telegram(weekly_report(state, week_start)):
+        if notify("TRADES", weekly_report(state, week_start), f"weekly|{week_start}"):
             state["last_weekly"] = week_start.isoformat()
             save_state(state)
             log.info("Weekly report sent for week starting %s", week_start)
@@ -868,7 +945,7 @@ def check_heartbeat(state: dict) -> None:
                    f"Setups today: {state.get('signals_today', {}).get(today, 0)}\n"
                    f"Open trades: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}\n"
                    f"{prices}")
-            if send_telegram(msg):
+            if notify("GENERAL", msg, f"heartbeat|{key}"):
                 state["hb_sent"][key] = True
                 save_state(state)
                 log.info("Heartbeat sent (%s)", hb)
@@ -929,40 +1006,46 @@ def show_next_scan() -> None:
 
 def next_scan_ts() -> float:
     now = time.time()
-    return (now // INTERVAL_SEC + 1) * INTERVAL_SEC + SCAN_DELAY_SEC
+    return ((now - SCAN_DELAY_SEC) // SCAN_INTERVAL_SEC + 1) * SCAN_INTERVAL_SEC + SCAN_DELAY_SEC
+
+
+def trend_destinations():
+    chats = list(TELEGRAM_CHAT_IDS) if TELEGRAM_TOKEN else []
+    if discord_enabled("GENERAL"):
+        chats.append("discord:general")
+    return chats
 
 
 def update_btc_trends(df: pd.DataFrame, state: dict) -> None:
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_IDS:
+    chats = trend_destinations()
+    if not chats:
         return
+    def deliver(chat, msg):
+        if chat == "discord:general":
+            return enqueue("GENERAL", msg)
+        return send_one(TELEGRAM_TOKEN, chat, msg)
     try:
         update_snapshot(df, state, int(time.time() * 1000),
-                        TELEGRAM_CHAT_IDS, trend_startup_pending,
-                        lambda chat, msg: send_one(TELEGRAM_TOKEN, chat, msg),
-                        save_state)
+                        chats, trend_startup_pending, deliver, save_state)
     except Exception as exc:
-        log.warning("BTC market trend deferred (%s): %s", type(exc).__name__, exc)
+        log.warning("BTC market trend deferred (%s)", type(exc).__name__)
 
 
 def start_btc_snapshot() -> None:
-    """One initialization-only fetch, not a signal scan; regular scheduler stays live."""
-    trend_startup_pending.update(str(c) for c in TELEGRAM_CHAT_IDS)
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_IDS:
+    """One initialization-only fetch; regular strategies stay on schedule."""
+    trend_startup_pending.update(trend_destinations())
+    if not trend_startup_pending:
         return
-    # If the next regular scan is imminent, use that result instead.
-    if next_scan_ts() - time.time() <= 30:
+    now = time.time()
+    next_15 = ((now - SCAN_DELAY_SEC) // INTERVAL_SEC + 1) * INTERVAL_SEC + SCAN_DELAY_SEC
+    if next_15 - now <= 30:
         return
-
     def fetch_startup():
         try:
-            df = fetch_candles("BTCUSDT")
-            startup_trend_queue.put(df)
+            startup_trend_queue.put(fetch_candles("BTCUSDT"))
         except Exception as exc:
-            log.warning("BTC startup snapshot deferred until next scan (%s)",
-                        type(exc).__name__)
-
-    threading.Thread(target=fetch_startup, name="btc-startup-trend",
-                     daemon=True).start()
+            log.warning("BTC startup snapshot deferred (%s)", type(exc).__name__)
+    threading.Thread(target=fetch_startup, name="btc-startup-trend", daemon=True).start()
 
 
 def poll_startup_snapshot(state: dict) -> None:
@@ -983,17 +1066,19 @@ def main() -> None:
     init_reports(state)
     save_state(state)
 
-    send_telegram(f"🚀 EMA + Supertrend scanner STARTED\n"
+    start_discord_worker(stop_event)
+    notify("GENERAL", f"🚀 EMA + Supertrend scanner STARTED\n"
                   f"Pairs: {', '.join(SYMBOLS)}\n"
-                  "Strategy: Separate BTC and ETH profiles\n"
-                  f"Timeframe: {INTERVAL}\n"
+                  "Strategies: 15M 1:1 | 15M 1:2 | 5M 1:1\n"
+                  "Confirmed candle scans: every 5m / 15m\n"
                   f"Open trades being tracked: {sum(1 for t in state['trades'] if t['status'] == 'OPEN')}\n"
                   f"Time: {datetime.now(TZ):%d %b %H:%M} IST")
     log.info("Bot started")
 
     if NEWS_ALERTS_ENABLED:
         start_news_worker(stop_event, BASE_DIR / "news_state.json",
-                          TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, NEWS_SHARE_GROUPS)
+                          TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, NEWS_SHARE_GROUPS,
+                          discord=discord_enabled("NEWS") and NEWS_SHARE_DISCORD)
 
     # Startup trend snapshot only; trade scans still follow the original schedule.
     start_btc_snapshot()
@@ -1011,18 +1096,17 @@ def main() -> None:
 
             clear_screen()
             daily_cleanup(state)
-            for s in SYMBOLS:
-                scan_symbol(s, state)
+            run_scan(int(target - SCAN_DELAY_SEC), state)
             check_heartbeat(state)
             check_reports(state)
             show_next_scan()
     except Exception as e:  # noqa: BLE001
         log.exception("Fatal error")
-        send_telegram(f"❌ Bot CRASHED: {str(e)[:300]}\nsystemd will restart it.")
+        notify("GENERAL", f"❌ Bot CRASHED: {type(e).__name__}\nsystemd will restart it.")
         sys.exit(1)
     finally:
         if stop_event.is_set():
-            send_telegram(f"🔴 EMA scanner STOPPED\n"
+            notify("GENERAL", f"🔴 EMA scanner STOPPED\n"
                           f"Time: {datetime.now(TZ):%d %b %H:%M} IST\n"
                           f"Uptime: {uptime_str()}")
             log.info("Bot stopped")
@@ -1031,12 +1115,14 @@ def main() -> None:
 from extras import structure_events, telegram_poll, scan_extras, send as send_one
 from news_alerts import start_news_worker
 from trend_alerts import update_snapshot
+from discord_alerts import enqueue, enabled as discord_enabled, start_worker as start_discord_worker
+NEWS_SHARE_DISCORD = os.getenv("NEWS_SHARE_DISCORD", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 def poll_commands(state):
     telegram_poll(state, TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, save_state)
 
 def extra_scan(symbol, df, state):
-    scan_extras(symbol, df, state, TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, save_state)
+    scan_extras(symbol, df, state, TELEGRAM_TOKEN, TELEGRAM_CHAT_IDS, save_state, enqueue)
 
 if __name__ == "__main__":
     main()

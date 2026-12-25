@@ -121,7 +121,7 @@ class NewsMonitor:
 
     def __init__(self, state_path: Path, token: str, chat_ids: list[str],
                  allow_groups: bool = False, clock=time.time,
-                 fetch=fetch_calendar, deliver=send):
+                 fetch=fetch_calendar, deliver=send, discord=False):
         self.path = Path(state_path)
         self.token = token
         # Private chat IDs are positive. Group/channel sharing is explicitly opt-in.
@@ -131,6 +131,9 @@ class NewsMonitor:
             or (allow_groups and str(chat).startswith("-")
                 and str(chat)[1:].isdigit() and int(chat) < 0)
         ))
+        self.discord = bool(discord)
+        if self.discord:
+            self.chats.append("discord:news")
         self.clock = clock
         self.fetch = fetch
         self.deliver = deliver
@@ -196,6 +199,12 @@ class NewsMonitor:
         log.info("Forex Factory calendar refreshed | USD high-impact timed events: %d",
                  len(events))
 
+    def deliver_to(self, chat, message):
+        if chat == "discord:news":
+            from discord_alerts import send_now
+            return send_now("NEWS", message)
+        return self.deliver(self.token, chat, message)
+
     def send_digest(self, now: float, fresh: bool) -> None:
         window = digest_window(now)
         if window is None:
@@ -207,7 +216,7 @@ class NewsMonitor:
                 continue
             message = digest_message(self.state["events"], now, slot, cutoff, fresh)
             try:
-                delivered = self.deliver(self.token, chat, message)
+                delivered = self.deliver_to(chat, message)
             except (requests.RequestException, ValueError, TypeError):
                 delivered = False
             if delivered:
@@ -219,7 +228,7 @@ class NewsMonitor:
                 log.warning("News digest delivery failed; retry in 60 seconds")
 
     def tick(self) -> None:
-        if not self.chats or not self.token:
+        if not self.chats or (not self.token and not self.discord):
             return
         now = self.clock()
         self.refresh(now)
@@ -241,7 +250,7 @@ class NewsMonitor:
                 if key in self.state["sent"] or key in self.retry_after:
                     continue
                 try:
-                    delivered = self.deliver(self.token, chat, news_message(event, now))
+                    delivered = self.deliver_to(chat, news_message(event, now))
                 except (requests.RequestException, ValueError, TypeError):
                     delivered = False
                 if delivered:
@@ -257,8 +266,8 @@ class NewsMonitor:
 
 def start_news_worker(stop_event: threading.Event, state_path: Path,
                       token: str, chat_ids: list[str],
-                      allow_groups: bool = False) -> threading.Thread:
-    monitor = NewsMonitor(state_path, token, chat_ids, allow_groups)
+                      allow_groups: bool = False, discord: bool = False) -> threading.Thread:
+    monitor = NewsMonitor(state_path, token, chat_ids if token else [], allow_groups, discord=discord)
 
     def run():
         log.info("USD high-impact news worker started | 15m lead + 09:00/21:00 IST digests | %d destination(s)",

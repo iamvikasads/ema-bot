@@ -209,19 +209,21 @@ class TrendTests(unittest.TestCase):
 
     def test_existing_scan_invokes_btc_only_without_new_fetch(self):
         df=candles(1000)
-        with patch.object(bot,"fetch_candles",return_value=df) as fetch, patch.object(bot,"add_indicators",side_effect=fake_indicators), patch.object(bot,"extra_scan"), patch.object(bot,"check_open_trades"), patch.object(bot,"evaluate",return_value=[]), patch.object(bot,"update_btc_trends") as update:
-            bot.scan_symbol("BTCUSDT",{"trades":[]})
-            bot.scan_symbol("ETHUSDT",{"trades":[]})
-        self.assertEqual(fetch.call_count,2)
+        latest=int(df.close_time.iloc[-1])+1
+        with patch.object(bot,"fetch_candles",return_value=df) as fetch, patch.object(bot,"add_indicators",side_effect=lambda d,**kw: d), patch.object(bot,"extra_scan") as extra, patch.object(bot,"check_open_trades"), patch.object(bot,"scan_profile") as scan, patch.object(bot,"update_btc_trends") as update:
+            bot.scan_interval("15m",{"trades":[]},latest)
+        fetch.assert_called_once_with("BTCUSDT","15m")
         update.assert_called_once()
-        self.assertEqual(bot.SYMBOLS,["BTCUSDT","ETHUSDT"])
+        extra.assert_called_once()
+        self.assertEqual([x.args[0].key for x in scan.call_args_list],["15M_1R","15M_2R"])
+        self.assertEqual(bot.SYMBOLS,["BTCUSDT"])
         self.assertEqual(bot.INTERVAL_SEC,900)
         self.assertEqual(bot.SCAN_DELAY_SEC,5)
 
     def test_startup_fetch_requests_only_btc_and_no_strategy_scan(self):
         df=candles(1000)
         pending=set()
-        with patch.object(bot,"trend_startup_pending",pending), patch.object(bot,"startup_trend_queue",bot.SimpleQueue()), patch.object(bot,"TELEGRAM_TOKEN","fake"), patch.object(bot,"TELEGRAM_CHAT_IDS",["1","-1002"]), patch.object(bot,"next_scan_ts",return_value=2000), patch.object(bot.time,"time",return_value=1900), patch.object(bot,"fetch_candles",return_value=df) as fetch, patch.object(bot,"scan_symbol") as scan, patch.object(bot.threading,"Thread") as thread, patch.object(bot,"update_btc_trends") as update:
+        with patch.object(bot,"trend_startup_pending",pending), patch.object(bot,"startup_trend_queue",bot.SimpleQueue()), patch.object(bot,"TELEGRAM_TOKEN","fake"), patch.object(bot,"TELEGRAM_CHAT_IDS",["1","-1002"]), patch.object(bot,"next_scan_ts",return_value=2000), patch.object(bot.time,"time",return_value=1900), patch.object(bot,"fetch_candles",return_value=df) as fetch, patch.object(bot,"scan_interval") as scan, patch.object(bot.threading,"Thread") as thread, patch.object(bot,"update_btc_trends") as update:
             thread.side_effect=lambda **kw: Mock(start=kw["target"])
             bot.start_btc_snapshot()
             bot.poll_startup_snapshot({})
@@ -232,7 +234,7 @@ class TrendTests(unittest.TestCase):
 
     def test_startup_imminent_scan_uses_regular_scan(self):
         pending=set()
-        with patch.object(bot,"trend_startup_pending",pending), patch.object(bot,"TELEGRAM_TOKEN","fake"), patch.object(bot,"TELEGRAM_CHAT_IDS",["1"]), patch.object(bot,"next_scan_ts",return_value=2000), patch.object(bot.time,"time",return_value=1980), patch.object(bot,"fetch_candles") as fetch, patch.object(bot.threading,"Thread") as thread:
+        with patch.object(bot,"trend_startup_pending",pending), patch.object(bot,"TELEGRAM_TOKEN","fake"), patch.object(bot,"TELEGRAM_CHAT_IDS",["1"]), patch.object(bot,"next_scan_ts",return_value=2000), patch.object(bot.time,"time",return_value=2680), patch.object(bot,"fetch_candles") as fetch, patch.object(bot.threading,"Thread") as thread:
             bot.start_btc_snapshot()
         fetch.assert_not_called()
         thread.assert_not_called()

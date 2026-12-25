@@ -7,3 +7,7 @@ venv/
 __pycache__/
 news_state.json
 news_state.json.tmp
+state.tmp
+discord_outbox.sqlite3*
+.env.*
+!.env.example

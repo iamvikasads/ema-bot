@@ -1,5 +1,5 @@
 [Unit]
-Description=EMA Combined 15m scanner bot
+Description=BTC 5m and 15m Telegram + Discord scanner bot
 After=network-online.target
 Wants=network-online.target
 

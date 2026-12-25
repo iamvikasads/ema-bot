@@ -130,7 +130,12 @@ def telegram_poll(state,token,allowed,save):
                 alerts=state.setdefault('price_alerts',{}).setdefault(chat,[])
                 pending=state.setdefault('price_pending',{})
                 if text in ('/start','/menu','/cancel'):
-                    pending.pop(chat,None); send(token,chat,'15M alerts menu. Choose a button.',True)
+                    pending.pop(chat,None)
+                    from discord_alerts import enabled
+                    welcome='15M alerts menu. Choose a button.'
+                    if enabled("ALERTS"):
+                        welcome += '\nTriggered BTC alert levels are also posted anonymously to Discord.'
+                    send(token,chat,welcome,True)
                 elif text in BTC_PRICE_BUTTONS:
                     pending[chat]=BTC_PRICE_BUTTONS[text]
                     send(token,chat,'/cancel')
@@ -159,18 +164,22 @@ def telegram_poll(state,token,allowed,save):
         logging.warning('Telegram polling failed: %s',type(e).__name__)
 
 
-def scan_extras(symbol,df,state,token,allowed,save):
-    if len(df)<2: return
+def scan_extras(symbol,df,state,token,allowed,save,discord=None):
+    if symbol != "BTCUSDT" or len(df)<2: return
     i=len(df)-1; end=int(df.close_time.iloc[i])+1; prev=float(df.close.iloc[i-1]); close=float(df.close.iloc[i])
     if end != int(time.time()//900)*900000: return
     for j,event,level in structure_events(df):
         if j!=i: continue
+        message = f'{symbol} | 15M | {event}\nBroken level: {level:.2f}\nConfirmed close: {close:.2f}'
+        seen=state.setdefault('structure_seen',{})
+        if discord and seen.get("discord|BTCUSDT|structure") != end:
+            if discord("BOS", message, f"structure|{end}|{event}"):
+                seen["discord|BTCUSDT|structure"] = end
+                save(state)
         for chat in allowed:
-            key=f'{chat}|{symbol}|structure'; seen=state.setdefault('structure_seen',{})
-            if seen.get(key)!=end and send(token,chat,f'{symbol} | 15M | {event}\nBroken level: {level:.2f}\nConfirmed close: {close:.2f}'):
+            key=f'{chat}|{symbol}|structure'
+            if seen.get(key)!=end and send(token,chat,message):
                 seen[key]=end; save(state)
-    # Price alerts are BTC-only. ETH structure alerts above remain active.
-    if symbol != "BTCUSDT": return
     opening=float(df.open.iloc[i]); high=float(df.high.iloc[i]); low=float(df.low.iloc[i])
     for chat,alerts in state.get('price_alerts',{}).items():
         if chat not in allowed: continue
@@ -202,5 +211,10 @@ def scan_extras(symbol,df,state,token,allowed,save):
                 detail=f'Crossed {"above" if up else "below"} {p:g}'
             else:
                 continue
-            if send(token,chat,f'{symbol} | 15M {label} ALERT\n{detail}\nConfirmed close: {close:.2f}'):
+            message=f'{symbol} | 15M {label} ALERT\n{detail}\nConfirmed close: {close:.2f}'
+            # Telegram retains individual one-shot delivery semantics; Discord
+            # queues a single anonymous notification per target/event/candle.
+            if discord:
+                discord("ALERTS", message, f"price|{end}|{label}|{float(p)!r}")
+            if send(token,chat,message):
                 alerts.remove(a); save(state)
