@@ -8,6 +8,8 @@ import requests
 from dotenv import load_dotenv
 from telegram_api import call,send
 from sweep import step,crossing
+from extras import structure_step
+from trend_alerts import update_trends, trend_message
 from news_alerts import start_news_worker, digest_message
 BASE=Path(__file__).resolve().parent
 load_dotenv(BASE/'.env')
@@ -23,8 +25,8 @@ def save(s):
 def load():
     if PATH.exists(): return json.loads(PATH.read_text())
     return {'markets':{},'alerts':{},'pending':{},'offset':0,'outbox':[],'heartbeat':{},'cleanup':''}
-def fetch(symbol,start=None):
-    params={'symbol':symbol,'interval':'15m','limit':1000}
+def fetch(symbol,start=None,interval="15m"):
+    params={'symbol':symbol,'interval':interval,'limit':1000}
     if start is not None: params['startTime']=start
     r=requests.get(SOURCES[symbol],params=params,timeout=(5,12)); r.raise_for_status()
     rows=r.json(); now=int(time.time()*1000)
@@ -54,8 +56,8 @@ def scan(s,symbol):
                 broadcast(s,f'{color} {symbol} — {name.upper()}\nTimeframe: 15M\nLevel: {p:g}\n'+(f'Type: {kind}\n' if kind else '')+f'Close: {c:g}\nTime: {stamp}')
             for chat,alerts in s['alerts'].items():
                 for a in alerts[:]:
-                    if a['symbol']==symbol and a['created']<=end and prev is not None and crossing(prev,c,a['price'],a['direction']):
-                        enqueue(s,chat,f'🔔 {symbol} — BREAK {a["direction"].upper()}\nTarget: {a["price"]:g}\nClose: {c:g}\nTimeframe: 15M\nTime: {stamp}'); alerts.remove(a)
+                    if a['symbol']==symbol and a['created']<=end and prev is not None and crossing(prev,c,a['price']):
+                        enqueue(s,chat,f'🔔 {symbol} — PRICE CROSS\nTarget: {a["price"]:g}\nClose: {c:g}\nTimeframe: 15M\nTime: {stamp}'); alerts.remove(a)
         m.update(last=end,close=c)
         if not warm: save(s)
     if warm and rows: save(s)
@@ -82,22 +84,21 @@ def commands(s):
             if text in ('/start','/menu'):
                 pending.pop(chat,None); reply='Select an asset to set a 15M price alert.'; menu=True
             elif text in BUTTONS: pending[chat]=BUTTONS[text]; reply='Enter target price. /cancel'
-            elif text=='/alerts': reply='\n'.join(f'{a["id"]}: {a["symbol"]} {a["direction"]} {a["price"]:g}' for a in alerts) or 'No active alerts.'
+            elif text=='/alerts': reply='\n'.join(f'{a["id"]}: {a["symbol"]} CROSS {a["price"]:g}' for a in alerts) or 'No active alerts.'
             elif text.startswith('/cancel'):
                 arg=text.split(maxsplit=1); pending.pop(chat,None)
                 if len(arg)>1:
                     before=len(alerts); alerts[:]=[a for a in alerts if a['id']!=arg[1]]; reply='Alert cancelled.' if len(alerts)<before else 'Alert ID not found.'
                 else: reply='Input cancelled. Use /alerts and /cancel ID to remove an alert.'
-            elif text=='/status': reply=status(s)
+            elif text=='/status': reply='\n\n'.join(trend_message(sym,s.get('trends',{}).get(sym,{})) for sym in SOURCES)
             elif text=='/news': reply=news_text()
             elif chat in pending:
                 try:
                     p=float(text); sym=pending[chat]; market=s['markets'].get(sym,{})
                     if not math.isfinite(p) or p<=0 or len(alerts)>=100: raise ValueError()
                     if time.time()*1000-market.get('last',0)>1800000: reply='Market data unavailable or stale. Try again later.'
-                    elif p==market['close']: reply='Target equals last confirmed close. Enter another price.'
                     else:
-                        direction='up' if p>market['close'] else 'down'; alerts.append(dict(id=uuid.uuid4().hex[:8],symbol=sym,price=p,direction=direction,created=int(time.time()*1000))); pending.pop(chat); reply=f'{sym} Break {direction.upper()} alert set at {p:g}. 15M close only.'
+                        alerts.append(dict(id=uuid.uuid4().hex[:8],symbol=sym,price=p,created=int(time.time()*1000))); pending.pop(chat); reply=f'{sym} price cross alert set at {p:g}. Either direction. 15M close only.'
                 except ValueError: reply='Enter a positive price (max 100 alerts).'
             if reply: send(TOKEN,chat,reply,menu)
         s['offset']=u['update_id']+1; save(s)
@@ -122,7 +123,7 @@ def main():
     logging.basicConfig(level=logging.INFO,handlers=[RotatingFileHandler(BASE/'logs'/'bot.log',maxBytes=1024*1024,backupCount=3),logging.StreamHandler()])
     s=load(); signal.signal(signal.SIGTERM,lambda *_:STOP.set()); signal.signal(signal.SIGINT,lambda *_:STOP.set())
     if os.getenv('NEWS_ALERTS_ENABLED','true').lower() in ('true','1','yes'): start_news_worker(STOP,NEWS,TOKEN,CHATS,allow_groups=os.getenv('NEWS_SHARE_GROUPS','false').lower()=='true')
-    last_scan={}
+    last_scan={}; announced=set()
     while not STOP.is_set():
         for sym in SOURCES:
             slot=int((time.time()-5)//900)
@@ -131,6 +132,10 @@ def main():
                     scan(s,sym)
                     if s['markets'].get(sym,{}).get('last',0)>=slot*900000-1: last_scan[sym]=slot
                 except Exception as e: log.warning('%s scan failed: %s',sym,type(e).__name__)
+        for sym in SOURCES:
+            try:
+                update_trends(s,sym,fetch,broadcast,save,announced)
+            except Exception as e: log.warning("%s trend failed: %s",sym,type(e).__name__)
         try: commands(s); maintenance(s); flush(s)
         except Exception as e: log.warning('Loop failed: %s',type(e).__name__)
         STOP.wait(10)

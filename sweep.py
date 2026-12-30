@@ -38,5 +38,7 @@ def step(s,h,l,c):
         elif breach: a['pending']=True
     return result
 
-def crossing(prev,close,p,direction):
-    return prev<=p<close if direction=='up' else prev>=p>close
+def crossing(prev,close,p,direction=None):
+    up=prev<=p<close
+    down=prev>=p>close
+    return up if direction=="up" else down if direction=="down" else up or down
