@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from extras import send
+from telegram_api import send
 
 CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 CALENDAR_PAGE = "https://www.forexfactory.com/calendar"
@@ -21,7 +21,7 @@ MAX_CACHE_AGE = 2 * REFRESH_SECONDS
 LEAD_SECONDS = 15 * 60
 CHECK_SECONDS = 5
 SEND_RETRY_SECONDS = 60
-DIGEST_HOURS = (9, 21)
+DIGEST_HOURS = (9,)
 DIGEST_GRACE_SECONDS = 15 * 60
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("emabot.news")
@@ -121,7 +121,7 @@ class NewsMonitor:
 
     def __init__(self, state_path: Path, token: str, chat_ids: list[str],
                  allow_groups: bool = False, clock=time.time,
-                 fetch=fetch_calendar, deliver=send, discord=False):
+                 fetch=fetch_calendar, deliver=send):
         self.path = Path(state_path)
         self.token = token
         # Private chat IDs are positive. Group/channel sharing is explicitly opt-in.
@@ -131,9 +131,7 @@ class NewsMonitor:
             or (allow_groups and str(chat).startswith("-")
                 and str(chat)[1:].isdigit() and int(chat) < 0)
         ))
-        self.discord = bool(discord)
-        if self.discord:
-            self.chats.append("discord:news")
+
         self.clock = clock
         self.fetch = fetch
         self.deliver = deliver
@@ -200,9 +198,6 @@ class NewsMonitor:
                  len(events))
 
     def deliver_to(self, chat, message):
-        if chat == "discord:news":
-            from discord_alerts import send_now
-            return send_now("NEWS", message)
         return self.deliver(self.token, chat, message)
 
     def send_digest(self, now: float, fresh: bool) -> None:
@@ -228,7 +223,7 @@ class NewsMonitor:
                 log.warning("News digest delivery failed; retry in 60 seconds")
 
     def tick(self) -> None:
-        if not self.chats or (not self.token and not self.discord):
+        if not self.chats or not self.token:
             return
         now = self.clock()
         self.refresh(now)
@@ -266,11 +261,11 @@ class NewsMonitor:
 
 def start_news_worker(stop_event: threading.Event, state_path: Path,
                       token: str, chat_ids: list[str],
-                      allow_groups: bool = False, discord: bool = False) -> threading.Thread:
-    monitor = NewsMonitor(state_path, token, chat_ids if token else [], allow_groups, discord=discord)
+                      allow_groups: bool = False) -> threading.Thread:
+    monitor = NewsMonitor(state_path, token, chat_ids if token else [], allow_groups)
 
     def run():
-        log.info("USD high-impact news worker started | 15m lead + 09:00/21:00 IST digests | %d destination(s)",
+        log.info("USD high-impact news worker started | 15m lead + 09:00 IST digests | %d destination(s)",
                  len(monitor.chats))
         if not monitor.chats:
             log.warning("No eligible news destinations; private chat IDs are enabled by default")

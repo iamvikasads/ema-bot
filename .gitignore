@@ -11,3 +11,6 @@ state.tmp
 discord_outbox.sqlite3*
 .env.*
 !.env.example
+
+alert_state.json
+alert_state.tmp

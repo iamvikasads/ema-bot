@@ -1,5 +1,5 @@
 [Unit]
-Description=BTC 5m and 15m Telegram + Discord scanner bot
+Description=BTC and Gold 15M Telegram market alerts
 After=network-online.target
 Wants=network-online.target
 
